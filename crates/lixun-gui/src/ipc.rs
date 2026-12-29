@@ -15,8 +15,8 @@
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use lixun_core::{Category, DocId, Hit};
 use lixun_ipc::{Phase, Request, Response, socket_path};
@@ -44,7 +44,8 @@ pub(crate) enum IpcMessage {
     },
     /// The search never reached the daemon (connect/write failed and
     /// the retry didn't either) or the reader lost the connection
-    /// mid-search. Deliberately NOT a synthetic empty Final: an empty
+    /// mid-search, or the daemon reported a terminal search error.
+    /// Deliberately NOT a synthetic empty Final: an empty
     /// Final renders as an authoritative "No results" for a query the
     /// daemon never answered. The GUI shows a daemon-unresponsive
     /// state with a Relaunch affordance instead.
@@ -76,7 +77,12 @@ impl Clone for IpcClient {
 struct Conn {
     stream: std::os::unix::net::UnixStream,
     reader_alive: Arc<AtomicBool>,
+    pending: PendingSearch,
 }
+
+/// Track each socket independently so a dying connection cannot report
+/// failure for a query that was retried on its replacement.
+type PendingSearch = Arc<Mutex<Option<(u64, Instant)>>>;
 
 /// Clears the connection's liveness flag on every `read_loop` exit path.
 struct ReaderAliveGuard(Arc<AtomicBool>);
@@ -87,11 +93,8 @@ impl Drop for ReaderAliveGuard {
     }
 }
 
-/// Read timeout on the persistent connection. This is a watchdog, not a
-/// per-search deadline: on expiry the reader emits a `SearchTimeout`
-/// notice for the current session (the GUI keeps its spinner up) and
-/// KEEPS reading, so a slow-but-successful fused Final is never
-/// discarded. Must exceed the daemon's semantic search timeout (5 s).
+/// The first expiry is advisory. A pending search is abandoned only
+/// after the longer client deadline.
 const READ_WATCHDOG: Duration = Duration::from_secs(10);
 
 pub(crate) fn start_ipc_thread(
@@ -99,10 +102,6 @@ pub(crate) fn start_ipc_thread(
 ) -> (IpcClient, async_channel::Receiver<IpcMessage>) {
     let (tx, rx) = mpsc::channel::<SearchRequest>();
     let (event_tx, event_rx) = async_channel::unbounded::<IpcMessage>();
-    // Epoch of the most recently written Search. The reader watchdog uses
-    // this to know whether a search is still awaiting its Final chunk.
-    let last_sent_epoch = Arc::new(AtomicU64::new(0));
-
     std::thread::spawn(move || {
         let mut conn: Option<Conn> = None;
 
@@ -127,20 +126,16 @@ pub(crate) fn start_ipc_thread(
                 category,
             };
             let Some(frame) = encode_frame(&req) else {
+                let _ = event_tx.send_blocking(IpcMessage::TransportFailed {
+                    epoch: epoch_at_send,
+                });
                 continue;
             };
 
-            last_sent_epoch.store(epoch_at_send, Ordering::SeqCst);
-
             // Try the live connection first; on write failure (daemon
             // restarted, socket dropped) reconnect once and retry.
-            let sent = send_search_frame(
-                &mut conn,
-                &frame,
-                &session_epoch,
-                &event_tx,
-                &last_sent_epoch,
-            );
+            let sent =
+                send_search_frame(&mut conn, &frame, &session_epoch, &event_tx, epoch_at_send);
             if !sent {
                 tracing::error!("ipc: failed to send search request to daemon");
                 // Tell the GUI the transport is down for the current
@@ -163,7 +158,6 @@ pub(crate) fn start_ipc_thread(
 fn connect_with_reader(
     session_epoch: &Arc<AtomicU64>,
     event_tx: &async_channel::Sender<IpcMessage>,
-    last_sent_epoch: &Arc<AtomicU64>,
 ) -> Option<Conn> {
     let sock = socket_path();
     let stream = match std::os::unix::net::UnixStream::connect(&sock) {
@@ -173,6 +167,8 @@ fn connect_with_reader(
             return None;
         }
     };
+    stream.set_write_timeout(Some(READ_WATCHDOG)).ok()?;
+    stream.set_read_timeout(Some(READ_WATCHDOG)).ok()?;
     let reader = match stream.try_clone() {
         Ok(r) => r,
         Err(e) => {
@@ -183,12 +179,14 @@ fn connect_with_reader(
     let reader_alive = Arc::new(AtomicBool::new(true));
     let session_epoch = Arc::clone(session_epoch);
     let event_tx = event_tx.clone();
-    let last_sent_epoch = Arc::clone(last_sent_epoch);
+    let pending = PendingSearch::default();
+    let reader_pending = Arc::clone(&pending);
     let alive = Arc::clone(&reader_alive);
-    std::thread::spawn(move || read_loop(reader, session_epoch, event_tx, last_sent_epoch, alive));
+    std::thread::spawn(move || read_loop(reader, session_epoch, event_tx, reader_pending, alive));
     Some(Conn {
         stream,
         reader_alive,
+        pending,
     })
 }
 
@@ -201,83 +199,54 @@ fn read_loop(
     mut stream: std::os::unix::net::UnixStream,
     session_epoch: Arc<AtomicU64>,
     event_tx: async_channel::Sender<IpcMessage>,
-    last_sent_epoch: Arc<AtomicU64>,
+    pending: PendingSearch,
     reader_alive: Arc<AtomicBool>,
 ) {
     let _alive = ReaderAliveGuard(reader_alive);
 
-    if let Err(e) = stream.set_read_timeout(Some(READ_WATCHDOG)) {
-        tracing::error!("Failed to set read watchdog: {}", e);
-        return;
-    }
-
-    // Highest epoch for which a Final (or terminal transport-failure
-    // notice) was delivered.
-    let mut last_final = 0u64;
     // Highest epoch the watchdog already flagged, so a search that
     // stays pending across several expiries produces one
     // `SearchTimeout`, not one per READ_WATCHDOG period.
-    let mut last_timeout = 0u64;
+    let mut last_timeout = None;
 
-    // Epoch still awaiting its Final for the *current* session, if
-    // any, given the highest epoch already answered (`delivered`).
-    let pending_epoch = |delivered: u64| -> Option<u64> {
-        let sent = last_sent_epoch.load(Ordering::SeqCst);
-        let session = session_epoch.load(Ordering::SeqCst);
-        (sent == session && delivered < sent).then_some(sent)
+    let pending_now = || {
+        pending
+            .lock()
+            .unwrap()
+            .filter(|(epoch, _)| *epoch == session_epoch.load(Ordering::SeqCst))
     };
 
-    let fail_if_pending = |last_final: &mut u64| {
-        if let Some(epoch) = pending_epoch(*last_final) {
+    let complete = |epoch| {
+        pending
+            .lock()
+            .unwrap()
+            .take_if(|(sent, _)| *sent == epoch)
+            .is_some()
+    };
+    let fail_if_pending = || {
+        if let Some((epoch, _)) = pending_now()
+            && complete(epoch)
+        {
             let _ = event_tx.send_blocking(IpcMessage::TransportFailed { epoch });
-            *last_final = epoch;
         }
+    };
+
+    let mut on_idle = || {
+        let Some((epoch, started)) = pending_now() else {
+            return true;
+        };
+        if started.elapsed() >= lixun_ipc::SEARCH_CLIENT_TIMEOUT {
+            return false;
+        }
+        if last_timeout != Some(epoch) {
+            let _ = event_tx.send_blocking(IpcMessage::SearchTimeout { epoch });
+            last_timeout = Some(epoch);
+        }
+        true
     };
 
     loop {
-        let mut header = [0u8; 4];
-        match stream.read_exact(&mut header) {
-            Ok(()) => {}
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock
-                    || e.kind() == std::io::ErrorKind::TimedOut =>
-            {
-                // Watchdog: a search has gone unanswered for READ_WATCHDOG.
-                // Flag it once but keep the connection open — a late
-                // Final still gets delivered if the session hasn't
-                // moved, and it will replace the GUI's slow-search
-                // spinner when it lands.
-                if let Some(epoch) = pending_epoch(last_final.max(last_timeout)) {
-                    let _ = event_tx.send_blocking(IpcMessage::SearchTimeout { epoch });
-                    last_timeout = epoch;
-                }
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!("ipc: reader connection closed: {}", e);
-                fail_if_pending(&mut last_final);
-                return;
-            }
-        }
-        let resp_len = u32::from_be_bytes(header) as usize;
-        if !(2..=lixun_ipc::MAX_FRAME_LEN).contains(&resp_len) {
-            tracing::error!("ipc: bad response frame length {}", resp_len);
-            fail_if_pending(&mut last_final);
-            return;
-        }
-        let mut version_buf = [0u8; 2];
-        if stream.read_exact(&mut version_buf).is_err() {
-            fail_if_pending(&mut last_final);
-            return;
-        }
-        let resp_version = u16::from_be_bytes(version_buf);
-        let mut resp_buf = vec![0u8; resp_len - 2];
-        if stream.read_exact(&mut resp_buf).is_err() {
-            fail_if_pending(&mut last_final);
-            return;
-        }
-
-        match lixun_ipc::decode_response(resp_version, &resp_buf) {
+        match read_response(&mut stream, &mut on_idle) {
             Ok(Response::SearchChunk {
                 epoch: resp_epoch,
                 phase,
@@ -298,6 +267,9 @@ fn read_loop(
                     continue;
                 }
                 let is_final = matches!(phase, Phase::Final);
+                if is_final && !complete(resp_epoch) {
+                    continue;
+                }
                 tracing::debug!(
                     "ipc: chunk received epoch={} phase={:?} hits={}",
                     resp_epoch,
@@ -312,8 +284,15 @@ fn read_loop(
                     claimed,
                     explanations,
                 });
-                if is_final {
-                    last_final = last_final.max(resp_epoch);
+            }
+            Ok(Response::Error(message)) => {
+                if let Some(epoch) = Response::search_error_epoch(&message) {
+                    if epoch == session_epoch.load(Ordering::SeqCst) && complete(epoch) {
+                        let _ = event_tx.send_blocking(IpcMessage::TransportFailed { epoch });
+                    }
+                } else {
+                    fail_if_pending();
+                    return;
                 }
             }
             Ok(Response::Cancelled {
@@ -333,8 +312,8 @@ fn read_loop(
                 );
             }
             Err(e) => {
-                tracing::error!("Failed to deserialize response: {}", e);
-                fail_if_pending(&mut last_final);
+                tracing::debug!("ipc: reader connection closed: {}", e);
+                fail_if_pending();
                 return;
             }
         }
@@ -375,24 +354,63 @@ pub(crate) fn send_record_query(q: &str) {
 /// Blocking — run on a worker thread unless the call site tolerates
 /// up to ~500 ms (startup-only fetches).
 fn one_shot_request(req: &Request) -> Option<Response> {
+    one_shot_with_timeout(req, std::time::Duration::from_millis(500))
+}
+
+pub(crate) fn show_repaired_launcher() -> bool {
+    matches!(
+        one_shot_with_timeout(&Request::Show, std::time::Duration::from_secs(12)),
+        Some(Response::Visibility { visible: true })
+    )
+}
+
+fn one_shot_with_timeout(req: &Request, timeout: std::time::Duration) -> Option<Response> {
     let sock = socket_path();
     let buf = encode_frame(req)?;
     let mut stream = std::os::unix::net::UnixStream::connect(&sock).ok()?;
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+    stream.set_read_timeout(Some(timeout)).ok()?;
+    stream.set_write_timeout(Some(timeout)).ok()?;
     stream.write_all(&buf).ok()?;
+    read_response(&mut stream, || false).ok()
+}
+
+/// A timeout while reading a split header must preserve the bytes already
+/// received. The persistent reader can wait again until its query deadline.
+fn read_response(
+    stream: &mut impl Read,
+    mut on_idle: impl FnMut() -> bool,
+) -> std::io::Result<Response> {
+    use std::io::{Error, ErrorKind};
 
     let mut header = [0u8; 4];
-    stream.read_exact(&mut header).ok()?;
+    let mut received = 0;
+    while received < header.len() {
+        match stream.read(&mut header[received..]) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(n) => received += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) && on_idle() =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
     let resp_len = u32::from_be_bytes(header) as usize;
     if !(2..=lixun_ipc::MAX_FRAME_LEN).contains(&resp_len) {
-        return None;
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            "bad response frame length",
+        ));
     }
     let mut version_buf = [0u8; 2];
-    stream.read_exact(&mut version_buf).ok()?;
+    stream.read_exact(&mut version_buf)?;
     let resp_version = u16::from_be_bytes(version_buf);
     let mut resp_buf = vec![0u8; resp_len - 2];
-    stream.read_exact(&mut resp_buf).ok()?;
-    lixun_ipc::decode_response(resp_version, &resp_buf).ok()
+    stream.read_exact(&mut resp_buf)?;
+    lixun_ipc::decode_response(resp_version, &resp_buf)
+        .map_err(|error| Error::new(ErrorKind::InvalidData, error))
 }
 
 /// Run `fetch` on a worker thread and deliver its result back on the
@@ -591,18 +609,23 @@ pub(crate) fn fetch_claimed_prefixes() -> Vec<String> {
     }
 }
 
-/// Resolve the connector name of the monitor that `window` is
-/// currently placed on. Returns `None` if the window hasn't been
-/// mapped yet or no monitor can be determined (unusual — happens
-/// on initial show race). The connector string (`"eDP-1"`,
-/// `"DP-2"`, …) is what `lixun-preview` matches against its own
-/// `display.monitors()` list to open on the same screen.
+/// A launcher's layer-shell output remains authoritative while unmapped
+/// and before the compositor's first surface-enter event. Without an
+/// explicit binding, use the mapped surface's actual monitor.
+pub(crate) fn launcher_monitor(window: &gtk::ApplicationWindow) -> Option<gtk::gdk::Monitor> {
+    use gtk::prelude::*;
+    use gtk4_layer_shell::LayerShell;
+    window.monitor().filter(|m| m.is_valid()).or_else(|| {
+        let surface = window.surface().filter(|s| s.is_mapped())?;
+        gtk::prelude::WidgetExt::display(window)
+            .monitor_at_surface(&surface)
+            .filter(|m| m.is_valid())
+    })
+}
+
 pub(crate) fn current_monitor_connector(window: &gtk::ApplicationWindow) -> Option<String> {
     use gtk::prelude::*;
-    let surface = window.surface()?;
-    let display = gtk::prelude::WidgetExt::display(window);
-    let monitor = display.monitor_at_surface(&surface)?;
-    monitor.connector().map(|s| String::from(s.as_str()))
+    launcher_monitor(window)?.connector().map(|s| s.to_string())
 }
 
 pub(crate) fn open_cited_fragment(
@@ -692,7 +715,7 @@ fn send_search_frame(
     frame: &[u8],
     session_epoch: &Arc<AtomicU64>,
     event_tx: &async_channel::Sender<IpcMessage>,
-    last_sent_epoch: &Arc<AtomicU64>,
+    epoch: u64,
 ) -> bool {
     for _attempt in 0..2 {
         // A dead reader leaves a writable socket behind, so drop the
@@ -705,15 +728,17 @@ fn send_search_frame(
             *conn = None;
         }
         if conn.is_none() {
-            *conn = connect_with_reader(session_epoch, event_tx, last_sent_epoch);
+            *conn = connect_with_reader(session_epoch, event_tx);
             if conn.is_none() {
                 break;
             }
         }
         if let Some(c) = conn.as_mut() {
+            *c.pending.lock().unwrap() = Some((epoch, Instant::now()));
             if c.stream.write_all(frame).is_ok() {
                 return true;
             }
+            c.pending.lock().unwrap().take();
             tracing::debug!("ipc: write failed, reconnecting");
             *conn = None;
         }
@@ -725,6 +750,58 @@ fn send_search_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_errors_only_finish_the_matching_epoch_once() {
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        for epoch in [3, 4, 4] {
+            let (version, data) =
+                lixun_ipc::encode_response(&Response::search_error(epoch, "failed")).unwrap();
+            writer
+                .write_all(&((data.len() + 2) as u32).to_be_bytes())
+                .unwrap();
+            writer.write_all(&version.to_be_bytes()).unwrap();
+            writer.write_all(&data).unwrap();
+        }
+        drop(writer);
+        let pending = Arc::new(Mutex::new(Some((4, Instant::now()))));
+        read_loop(
+            reader,
+            Arc::new(AtomicU64::new(4)),
+            tx,
+            pending.clone(),
+            Arc::default(),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(IpcMessage::TransportFailed { epoch: 4 })
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn overdue_search_fails_instead_of_waiting_for_a_missing_final() {
+        let (_writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_millis(5)))
+            .unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let started = Instant::now() - lixun_ipc::SEARCH_CLIENT_TIMEOUT;
+        let pending = Arc::new(Mutex::new(Some((6, started))));
+        read_loop(
+            reader,
+            Arc::new(AtomicU64::new(6)),
+            tx,
+            pending,
+            Arc::default(),
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(IpcMessage::TransportFailed { epoch: 6 })
+        ));
+    }
 
     #[test]
     fn click_emits_both_requests_with_query() {

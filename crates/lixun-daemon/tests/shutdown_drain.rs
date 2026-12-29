@@ -65,7 +65,8 @@ async fn shutdown_drains_pending_upsert_within_timeout() {
     tokio::time::timeout(Duration::from_secs(30), writer_handle)
         .await
         .expect("writer should drain within timeout")
-        .expect("writer task should not panic");
+        .expect("writer task should not panic")
+        .expect("the final commit should succeed");
 
     let reopened = LixunIndex::create_or_open(&index_path, RankingConfig::default()).unwrap();
     reopened.reload().unwrap();

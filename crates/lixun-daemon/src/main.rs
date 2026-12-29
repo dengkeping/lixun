@@ -321,13 +321,15 @@ fn main() -> Result<()> {
 
     let _lock = try_single_instance()?;
 
+    let repair = Arc::new(GuiControl::config_repair());
     let config = match config::Config::load() {
-        Ok(config) => config,
+        Ok(config) => Some(config),
         Err(error) => tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
-            .block_on(wait_for_valid_config(error))?,
+            .block_on(wait_for_valid_config(error, &repair))?,
     };
+    let Some(config) = config else { return Ok(()) };
     let initial_profile = config.resolved_profile();
     let profile_swap: Arc<ArcSwap<lixun_core::ImpactProfile>> =
         Arc::new(ArcSwap::from_pointee(initial_profile.clone()));
@@ -349,7 +351,7 @@ fn main() -> Result<()> {
         .enable_all()
         .build()?;
 
-    rt.block_on(async_main(config, None, profile, profile_swap))
+    rt.block_on(async_main(config, None, profile, profile_swap, repair))
 }
 
 fn bind_control_socket() -> Result<tokio::net::UnixListener> {
@@ -380,17 +382,39 @@ fn bind_control_socket() -> Result<tokio::net::UnixListener> {
 
 /// Keep the control socket available without opening the index, starting
 /// plugins, or consuming pending OCR work until the policy can be read.
-async fn wait_for_valid_config(mut error: anyhow::Error) -> Result<config::Config> {
+async fn wait_for_valid_config(
+    mut error: anyhow::Error,
+    gui_control: &Arc<GuiControl>,
+) -> Result<Option<config::Config>> {
     let listener = bind_control_socket()?;
     let mut retry = tokio::time::interval(std::time::Duration::from_secs(1));
     let (path, _) = config::Config::user_config_path();
+    // Only observe an existing shortcut. Registering a guessed default here
+    // could overwrite the user's binding before their config is readable.
+    let mut hotkey = hotkeys::listen_for_existing_toggle();
+    let gui = gui_control.clone();
+    tokio::spawn(async move {
+        while hotkey.recv().await.is_some() {
+            if let Err(e) = gui.dispatch(GuiCommand::Toggle).await {
+                tracing::warn!("Could not show configuration repair window: {e}");
+            }
+        }
+    });
+    let mut signals = signal_hook_tokio::Signals::new([
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGINT,
+    ])?;
     tracing::error!("indexing paused: unreadable or invalid configuration");
     loop {
         tokio::select! {
+            _ = signals.next() => {
+                gui_control.shutdown().await;
+                return Ok(None);
+            }
             _ = retry.tick() => {
                 // Removing the broken file while editing must not broaden the roots.
                 match config::Config::read_existing(&path) {
-                    Ok(config) => return Ok(config),
+                    Ok(config) => return Ok(Some(config)),
                     Err(cause) => error = cause,
                 }
             }
@@ -403,13 +427,20 @@ async fn wait_for_valid_config(mut error: anyhow::Error) -> Result<config::Confi
                 } else {
                     "invalid configuration value or exclusion expression".into()
                 };
+                let gui = gui_control.clone();
                 tokio::spawn(async move {
                     let (mut reader, writer) = tokio::io::split(stream);
                     let result = tokio::time::timeout(std::time::Duration::from_secs(2),
                         async { read_request(&mut reader, &mut Vec::new()).await }).await;
-                    if let Ok(Ok(Some((version, _)))) = result {
+                    if let Ok(Ok(Some((version, request)))) = result {
+                        let reply = match request {
+                            Request::Show => gui_result_to_response(gui.dispatch(GuiCommand::Show).await),
+                            Request::Toggle => gui_result_to_response(gui.dispatch(GuiCommand::Toggle).await),
+                            Request::Hide => gui_result_to_response(gui.dispatch(GuiCommand::Hide).await),
+                            _ => Response::Error(format!("Indexing paused: {cause}")),
+                        };
                         let (tx, rx) = mpsc::channel(1);
-                        let _ = tx.send(Response::Error(format!("Indexing paused: {cause}"))).await;
+                        let _ = tx.send(reply).await;
                         drop(tx);
                         let _ = writer_task(writer, rx, version).await;
                     }
@@ -441,7 +472,7 @@ fn open_ocr_queue(
 }
 
 fn start_battery_watcher(
-    config: &config::Config,
+    config: Arc<config::Config>,
     profile_swap: &Arc<ArcSwap<lixun_core::ImpactProfile>>,
 ) {
     if config.impact.follow_battery {
@@ -455,7 +486,7 @@ fn start_battery_watcher(
             if old.level == level {
                 return;
             }
-            let new_profile = lixun_core::ImpactProfile::from_level(level, cpus);
+            let new_profile = config.profile_for_level(level);
             let (applied_hot, requires_restart) = impact_diff_hot_cold(old.as_ref(), &new_profile);
             sched::apply_nice_only(new_profile.daemon_nice);
             apply_swap.store(Arc::new(new_profile.clone()));
@@ -482,6 +513,7 @@ async fn async_main(
     config_error: Option<String>,
     profile: Arc<lixun_core::ImpactProfile>,
     profile_swap: Arc<ArcSwap<lixun_core::ImpactProfile>>,
+    repair: Arc<GuiControl>,
 ) -> Result<()> {
     tracing::info!("Config loaded: roots={:?}", config.roots);
 
@@ -496,6 +528,10 @@ async fn async_main(
         std::time::Duration::from_secs(config.extractor_timeout_secs),
     );
     extract_caps.ocr_enabled = config.ocr.enabled;
+    if extract_caps.ocr_enabled {
+        extract_caps.tesseract_langs =
+            resolve_ocr_langs(&config.ocr.languages, &extract_caps.tesseract_langs);
+    }
     lixun_extract::init_capabilities(extract_caps.clone());
 
     // Ensure the state directory exists on disk before any subsystem
@@ -840,7 +876,7 @@ async fn async_main(
         });
     }
 
-    start_battery_watcher(config, &profile_swap);
+    start_battery_watcher(shared_config.clone(), &profile_swap);
 
     let socket_path = socket_path();
     let listener = bind_control_socket()?;
@@ -916,6 +952,7 @@ async fn async_main(
             _ = shutdown_rx.recv() => {
                 tracing::info!("Shutting down gracefully...");
                 gui_control.shutdown().await;
+                repair.shutdown().await;
                 let _ = std::fs::remove_file(&socket_path);
 
                 {
@@ -943,21 +980,20 @@ async fn async_main(
                     tracing::error!("Failed to save symlink alias store: {}", e);
                 }
 
-                let _ = tokio::time::timeout(
+                tokio::time::timeout(
                     std::time::Duration::from_secs(2),
                     mutation_tx.send(index_service::Mutation::Shutdown),
                 )
-                .await;
+                .await.context("timed out requesting index writer shutdown")?
+                .context("index writer stopped before shutdown")?;
 
                 match tokio::time::timeout(std::time::Duration::from_secs(30), &mut writer_handle).await {
-                    Ok(Ok(())) => {
+                    Ok(Ok(Ok(()))) => {
                         tracing::info!("shutdown: writer drain complete");
                         break;
                     }
-                    Ok(Err(e)) => {
-                        tracing::warn!("writer join error: {e}");
-                        break;
-                    }
+                    Ok(Ok(Err(error))) => return Err(error.context("index writer drain failed")),
+                    Ok(Err(e)) => return Err(anyhow::anyhow!("writer join error: {e}")),
                     Err(_) => {
                         tracing::warn!("pending index mutations may not have committed");
                         return Err(anyhow::anyhow!("writer drain timed out after 30s"));
@@ -1112,6 +1148,7 @@ fn collect_memory_stats() -> lixun_ipc::MemoryStats {
     m
 }
 
+#[derive(Clone)]
 struct SearchSlot {
     generation: u64,
     epoch: u64,
@@ -1157,9 +1194,14 @@ async fn process_search_chunk(
 )> {
     let now = chrono::Utc::now().timestamp();
 
-    let hidden: std::collections::HashSet<String> =
-        blocklist.read().await.list().into_iter().collect();
-    pairs.retain(|(hit, _)| !hidden.contains(&hit.id.0));
+    // Hidden lexical hits must not influence the score scale for plugins.
+    // Release the read lock before running any slow source.
+    {
+        let hidden = blocklist.read().await;
+        if !hidden.is_empty() {
+            pairs.retain(|(hit, _)| !hidden.contains(&hit.id.0));
+        }
+    }
 
     let claiming_entry = if phase == lixun_fusion::Phase::Final {
         registry.instances.iter().find(|e| e.source.claims_query(q))
@@ -1176,7 +1218,7 @@ async fn process_search_chunk(
         let state_dir = claimer.state_dir.clone();
         let cancel_probe = cancel.clone();
 
-        let mut plugin_hits = tokio::task::spawn_blocking(move || {
+        let plugin_hits = tokio::task::spawn_blocking(move || {
             // Superseded before the blocking pool even scheduled us:
             // skip the plugin call instead of burning a worker.
             if cancel_probe.is_cancelled() {
@@ -1191,9 +1233,8 @@ async fn process_search_chunk(
             plugin.on_query(&q_str, &ctx)
         })
         .await
-        .unwrap_or_default();
+        .context("query source failed")?;
 
-        plugin_hits.retain(|hit| !hidden.contains(&hit.id.0));
         pairs.extend(plugin_hits.into_iter().map(plugin_hit_with_breakdown));
     } else {
         {
@@ -1219,11 +1260,15 @@ async fn process_search_chunk(
         }
 
         if phase == lixun_fusion::Phase::Final {
-            append_plugin_hits(&mut pairs, registry, q, cancel, &hidden).await;
+            append_plugin_hits(&mut pairs, registry, q, cancel).await;
         }
     }
 
     let claimed = claiming_entry.is_some();
+    if phase == lixun_fusion::Phase::Final {
+        let hidden = blocklist.read().await;
+        pairs.retain(|(hit, _)| !hidden.contains(&hit.id.0));
+    }
     if let Some(category) = category
         && !claimed
     {
@@ -1232,9 +1277,7 @@ async fn process_search_chunk(
         pairs.retain(|(hit, _)| hit.category == category);
     }
     pairs.sort_by(lixun_core::compare_ranked_hits);
-    if category.is_some() && !claimed {
-        pairs.truncate(limit as usize);
-    }
+    pairs.truncate(limit as usize);
 
     let mut hits = Vec::with_capacity(pairs.len());
     let mut explanations = Vec::new();
@@ -1291,7 +1334,6 @@ const ABSOLUTE_RESULT_CEILING: u32 = 1000;
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_search(
-    generation: u64,
     cancel: CancellationToken,
     write_tx: mpsc::Sender<Response>,
     epoch: u64,
@@ -1305,8 +1347,7 @@ async fn handle_search(
     blocklist: Arc<RwLock<Blocklist>>,
     config: Arc<config::Config>,
     registry: Arc<lixun_indexer::SourceRegistry>,
-    active_search_slot: Arc<tokio::sync::Mutex<Option<SearchSlot>>>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Response> {
     // The client-supplied limit is untrusted; cap it by the
     // config-validated ceiling (×4 for the R7 "Show more" step)
     // bounded by the absolute ceiling. The ceiling can never fall
@@ -1317,7 +1358,8 @@ async fn handle_search(
         .saturating_mul(4)
         .clamp(1, ABSOLUTE_RESULT_CEILING);
     let limit = limit.clamp(1, ceiling);
-    // Leave room on a filtered page for hidden hits and stage-2 reranking.
+    let hidden = blocklist.read().await.snapshot();
+    // Category pages keep additional candidates for stage-2 reranking.
     let fetch_limit = if category.is_some() {
         limit.saturating_mul(4).min(ABSOLUTE_RESULT_CEILING)
     } else {
@@ -1329,14 +1371,10 @@ async fn handle_search(
     };
 
     let mut rx = fusion
-        .search_streaming_in_category(&query_obj, category, cancel.clone())
+        .search_streaming_visible(&query_obj, category, hidden, cancel.clone())
         .await?;
 
     while let Some(chunk) = rx.recv().await {
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-
         let (processed_hits, calculation, top_hit_id, explanations, claimed) =
             process_search_chunk(
                 category,
@@ -1354,10 +1392,6 @@ async fn handle_search(
             )
             .await?;
 
-        if cancel.is_cancelled() {
-            return Ok(());
-        }
-
         let phase = match chunk.phase {
             lixun_fusion::Phase::Initial => lixun_ipc::Phase::Initial,
             lixun_fusion::Phase::Final => lixun_ipc::Phase::Final,
@@ -1373,19 +1407,77 @@ async fn handle_search(
             claimed,
         };
 
-        if write_tx.send(resp).await.is_err() {
-            return Ok(());
+        if phase == lixun_ipc::Phase::Final {
+            return Ok(resp);
         }
+        write_tx.send(resp).await.context("client disconnected")?;
     }
+    anyhow::bail!("search stream closed before its final result")
+}
 
-    let mut slot = active_search_slot.lock().await;
-    if let Some(s) = slot.as_ref()
-        && s.generation == generation
+/// The owner of a query sends exactly one terminal frame. A newer search
+/// takes ownership of the slot and sends Cancelled for the preceding epoch.
+async fn finish_search(
+    search: impl Future<Output = anyhow::Result<Response>>,
+    current: SearchSlot,
+    active: Arc<tokio::sync::Mutex<Option<SearchSlot>>>,
+    tx: mpsc::Sender<Response>,
+    timeout: std::time::Duration,
+) -> Result<()> {
+    use futures::FutureExt;
+
+    let guarded = std::panic::AssertUnwindSafe(search).catch_unwind();
+    let outcome = tokio::select! {
+        biased;
+        _ = current.cancel.cancelled() => return Ok(()),
+        result = tokio::time::timeout(timeout, guarded) => result,
+    };
+    let response = match outcome {
+        Ok(Ok(Ok(response))) => response,
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(%error, "search failed");
+            Response::search_error(current.epoch, "search failed")
+        }
+        Ok(Err(_)) => Response::search_error(current.epoch, "search task failed"),
+        Err(_) => Response::search_error(current.epoch, "search timed out"),
+    };
+    // Stop workers that might still be waiting for a slow source.
+    current.cancel.cancel();
+    let permit = tx.reserve().await.context("client disconnected")?;
+    let mut slot = active.lock().await;
+    if slot
+        .as_ref()
+        .is_some_and(|s| s.generation == current.generation)
     {
-        *slot = None;
+        slot.take();
+        permit.send(response);
     }
-
     Ok(())
+}
+
+fn encode_reply(version: u16, response: &Response, max_payload: usize) -> Result<Option<Vec<u8>>> {
+    let failure = match lixun_ipc::encode_response_for_version(version, response) {
+        Ok(bytes) if bytes.len() <= max_payload => return Ok(Some(bytes)),
+        Ok(_) => anyhow::anyhow!("response exceeds maximum frame size"),
+        Err(error) => error.into(),
+    };
+    let Response::SearchChunk { epoch, phase, .. } = response else {
+        return Err(failure);
+    };
+    // A provisional page may be omitted. If the authoritative page cannot
+    // be sent, fail just its epoch and keep the connection usable.
+    if *phase == lixun_ipc::Phase::Initial {
+        return Ok(None);
+    }
+    tracing::warn!(%failure, "cannot send search results");
+    let error =
+        Response::search_error(*epoch, "could not encode search results within frame limit");
+    let bytes = lixun_ipc::encode_response_for_version(version, &error)?;
+    anyhow::ensure!(
+        bytes.len() <= max_payload,
+        "search error exceeds frame limit"
+    );
+    Ok(Some(bytes))
 }
 
 async fn writer_task(
@@ -1394,11 +1486,10 @@ async fn writer_task(
     negotiated_version: u16,
 ) -> anyhow::Result<()> {
     while let Some(resp) = rx.recv().await {
-        let payload = lixun_ipc::encode_response_for_version(negotiated_version, &resp)?;
-        anyhow::ensure!(
-            payload.len() <= lixun_ipc::MAX_FRAME_LEN - 2,
-            "response exceeds maximum frame size"
-        );
+        let Some(payload) = encode_reply(negotiated_version, &resp, lixun_ipc::MAX_FRAME_LEN - 2)?
+        else {
+            continue;
+        };
         let total_len = (2 + payload.len()) as u32;
         let mut out = BytesMut::with_capacity(4 + total_len as usize);
         out.put_u32(total_len);
@@ -1409,18 +1500,33 @@ async fn writer_task(
     Ok(())
 }
 
+// A search may finish between any two bytes. The connection owns every
+// byte already consumed so dropping read_request in select! loses nothing.
+async fn fill_frame(
+    reader: &mut (impl tokio::io::AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+    end: usize,
+) -> std::io::Result<bool> {
+    while buf.len() < end {
+        let remaining = (end - buf.len()) as u64;
+        if (&mut *reader).take(remaining).read_buf(buf).await? == 0 {
+            if buf.is_empty() {
+                return Ok(false);
+            }
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(true)
+}
+
 async fn read_request(
-    stream_read: &mut tokio::io::ReadHalf<tokio::net::UnixStream>,
+    stream_read: &mut (impl tokio::io::AsyncRead + Unpin),
     frame_buf: &mut Vec<u8>,
 ) -> anyhow::Result<Option<(u16, Request)>> {
-    let mut hdr = [0u8; 4];
-    match stream_read.read_exact(&mut hdr).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => return Ok(None),
-        Err(e) => return Err(e.into()),
+    if !fill_frame(stream_read, frame_buf, 4).await? {
+        return Ok(None);
     }
-    let frame_len = u32::from_be_bytes(hdr) as usize;
+    let frame_len = u32::from_be_bytes(frame_buf[..4].try_into()?) as usize;
     if frame_len < 2 {
         anyhow::bail!("frame too short for version");
     }
@@ -1431,16 +1537,14 @@ async fn read_request(
             lixun_ipc::MAX_FRAME_LEN
         );
     }
-    let mut ver_buf = [0u8; 2];
-    stream_read.read_exact(&mut ver_buf).await?;
-    let version = u16::from_be_bytes(ver_buf);
+    fill_frame(stream_read, frame_buf, 6).await?;
+    let version = u16::from_be_bytes(frame_buf[4..6].try_into()?);
     if !(PROTOCOL_VERSION_LEGACY..=lixun_ipc::PROTOCOL_VERSION_NAMED).contains(&version) {
         return Err(lixun_ipc::DecodeError::UnsupportedVersion(version).into());
     }
+    fill_frame(stream_read, frame_buf, frame_len + 4).await?;
+    let parsed = lixun_ipc::decode_request(version, &frame_buf[6..])?;
     frame_buf.clear();
-    frame_buf.resize(frame_len - 2, 0);
-    stream_read.read_exact(frame_buf).await?;
-    let parsed = lixun_ipc::decode_request(version, frame_buf)?;
     Ok(Some((version, parsed)))
 }
 
@@ -1480,26 +1584,28 @@ impl ClientServices {
                 epoch,
                 category,
             } => {
-                let mut slot = conn_state.active_search_slot.lock().await;
-                if let Some(prev) = slot.take() {
-                    prev.cancel.cancel();
-                    // Best-effort: short queries may still complete and emit a
-                    // SearchChunk before observing the cancel token. The GUI
-                    // tolerates a Cancelled arriving after a final chunk.
-                    let _ = write_tx
-                        .send(Response::Cancelled { epoch: prev.epoch })
-                        .await;
-                }
                 let generation = conn_state
                     .next_search_generation
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let cancel = CancellationToken::new();
-                *slot = Some(SearchSlot {
+                let current = SearchSlot {
                     generation,
                     epoch,
                     cancel: cancel.clone(),
-                });
-                drop(slot);
+                };
+                // Never wait for writer capacity while holding the slot. A
+                // completed search may already have reserved the last permit.
+                let previous = conn_state
+                    .active_search_slot
+                    .lock()
+                    .await
+                    .replace(current.clone());
+                if let Some(prev) = previous {
+                    prev.cancel.cancel();
+                    let _ = write_tx
+                        .send(Response::Cancelled { epoch: prev.epoch })
+                        .await;
+                }
 
                 let write_tx_c = write_tx.clone();
                 let fusion_c = Arc::clone(&fusion);
@@ -1510,8 +1616,7 @@ impl ClientServices {
                 let registry_c = Arc::clone(&self.registry);
                 let active_slot_c = Arc::clone(&conn_state.active_search_slot);
 
-                search_tasks.spawn(handle_search(
-                    generation,
+                let search = handle_search(
                     cancel,
                     write_tx_c,
                     epoch,
@@ -1525,7 +1630,13 @@ impl ClientServices {
                     blocklist_c,
                     config_c,
                     registry_c,
+                );
+                search_tasks.spawn(finish_search(
+                    search,
+                    current,
                     active_slot_c,
+                    write_tx.clone(),
+                    lixun_ipc::SEARCH_TIMEOUT,
                 ));
                 return None;
             }
@@ -1849,17 +1960,15 @@ impl ClientServices {
         // order so the frecency ranking survives.
         let limit = limit.min(self.config.max_results) as usize;
         let now = chrono::Utc::now().timestamp();
+        let hidden = self.blocklist.read().await.snapshot();
+        let fetch = limit.saturating_mul(2);
         let mut ids = {
             let frec = self.frecency.read().await;
-            frec.top_docs(now, limit.saturating_mul(2))
+            frec.top_docs(now, fetch.saturating_add(hidden.len()))
         };
         // User-hidden docs never come back as Recents (C2).
-        {
-            let list = self.blocklist.read().await;
-            if !list.is_empty() {
-                ids.retain(|id| !list.contains(id));
-            }
-        }
+        ids.retain(|id| !hidden.contains(id));
+        ids.truncate(fetch);
         let mut hits: Vec<lixun_core::Hit> = match fusion.hydrate_docs(ids).await {
             Ok(pairs) => pairs.into_iter().map(|(h, _)| h).collect(),
             Err(e) => {
@@ -1905,7 +2014,7 @@ impl ClientServices {
 
     fn set_impact(&self, level: lixun_core::SystemImpact, persist: bool) -> Response {
         let old = self.profile_swap.load_full();
-        let new_profile = lixun_core::ImpactProfile::from_level(level, num_cpus::get());
+        let new_profile = self.config.profile_for_level(level);
         let (applied_hot, requires_restart) = impact_diff_hot_cold(old.as_ref(), &new_profile);
         sched::apply_nice_only(new_profile.daemon_nice);
         self.profile_swap.store(Arc::new(new_profile.clone()));
@@ -2206,6 +2315,16 @@ impl lixun_sources::HasBody for SearchHandleBodyChecker {
     fn get_body(&self, doc_id: &str) -> anyhow::Result<Option<String>> {
         Ok(self.search.get_body_blocking(doc_id).unwrap_or(None))
     }
+
+    fn get_body_if_current(
+        &self,
+        doc_id: &str,
+        mtime: i64,
+        size: u64,
+    ) -> anyhow::Result<Option<String>> {
+        self.search
+            .get_body_if_current_blocking(doc_id, mtime, size)
+    }
 }
 
 // Adapter bridging lixun-sources::OcrEnqueue to the concrete OcrQueue;
@@ -2254,20 +2373,24 @@ impl lixun_indexer::ocr_tick::IdleGate for StatsIdleGate {
 /// profile so `lixun impact set` propagates without a restart.
 struct ArcSwapOcrRefresh {
     profile_swap: Arc<ArcSwap<lixun_core::ImpactProfile>>,
+    pressure: lixun_indexer::psi_gate::CpuPsiGate,
+}
+
+impl lixun_indexer::ocr_tick::IdleGate for ArcSwapOcrRefresh {
+    fn is_idle(&self) -> bool {
+        !self.profile_swap.load().ocr_adaptive_throttle || self.pressure.is_idle()
+    }
 }
 
 impl lixun_indexer::ocr_tick::OcrCfgRefresh for ArcSwapOcrRefresh {
     fn refresh(&self) -> lixun_indexer::ocr_tick::OcrCfgUpdate {
-        let p = self.profile_swap.load();
-        let throttle = if p.ocr_adaptive_throttle {
-            Some((p.ocr_nice_level, p.ocr_io_class_idle))
-        } else {
-            None
-        };
+        let profile = self.profile_swap.load();
         lixun_indexer::ocr_tick::OcrCfgUpdate {
-            interval: p.ocr_worker_interval,
-            jobs_per_tick: p.ocr_jobs_per_tick,
-            throttle,
+            interval: profile.ocr_worker_interval,
+            jobs_per_tick: profile.ocr_jobs_per_tick,
+            throttle: profile
+                .ocr_adaptive_throttle
+                .then_some((profile.ocr_nice_level, profile.ocr_io_class_idle)),
         }
     }
 }
@@ -2312,29 +2435,22 @@ fn spawn_ocr_worker(
         content_filter_enabled: config.ocr.content_filter.enabled,
         content_filter_min_text_components: config.ocr.content_filter.min_text_components,
     };
-    let idle: Arc<dyn lixun_indexer::ocr_tick::IdleGate> = if config.ocr.adaptive_throttle {
-        let stats_gate: Arc<dyn lixun_indexer::ocr_tick::IdleGate> =
-            Arc::new(StatsIdleGate { stats });
-        let psi_gate: Arc<dyn lixun_indexer::ocr_tick::IdleGate> = Arc::new(
-            lixun_indexer::psi_gate::CpuPsiGate::new(config.ocr.max_cpu_pressure_avg10),
-        );
-        Arc::new(lixun_indexer::psi_gate::CompositeIdleGate {
-            gates: vec![stats_gate, psi_gate],
-        })
-    } else {
-        Arc::new(StatsIdleGate { stats })
-    };
-    let handle = lixun_indexer::ocr_tick::spawn(
+    let refresh = Arc::new(ArcSwapOcrRefresh {
+        profile_swap,
+        pressure: lixun_indexer::psi_gate::CpuPsiGate::new(config.ocr.max_cpu_pressure_avg10),
+    });
+    let idle = Arc::new(lixun_indexer::psi_gate::CompositeIdleGate {
+        gates: vec![Arc::new(StatsIdleGate { stats }), refresh.clone()],
+    });
+    drop(lixun_indexer::ocr_tick::spawn(
         queue,
         idle,
         sink,
         Arc::new(caps),
         cfg,
         worker_stats,
-        Some(Arc::new(ArcSwapOcrRefresh { profile_swap })
-            as Arc<dyn lixun_indexer::ocr_tick::OcrCfgRefresh>),
-    );
-    std::mem::forget(handle);
+        Some(refresh),
+    ));
 }
 
 /// Adapter exposing the OCR queue's zombie-reap query behind the
@@ -2392,7 +2508,6 @@ async fn append_plugin_hits(
     registry: &lixun_indexer::SourceRegistry,
     q: &str,
     cancel: &CancellationToken,
-    hidden: &std::collections::HashSet<String>,
 ) {
     // Fan-out plugin hits do not share a score scale with
     // BM25 × multiplier × stage-2 lexical scores. Contract: a
@@ -2440,9 +2555,6 @@ async fn append_plugin_hits(
             Ok(h) => h,
             Err(_) => continue,
         };
-        if !hidden.is_empty() {
-            plugin_hits.retain(|h| !hidden.contains(&h.id.0));
-        }
         for h in &mut plugin_hits {
             h.score = h.score.clamp(0.0, 1.0) * max_lexical_score;
         }
@@ -2488,6 +2600,130 @@ mod tests {
     fn clamp_stage2_mult_caps_at_total() {
         assert_eq!(clamp_stage2_mult(10.0, 6.0), 6.0);
         assert_eq!(clamp_stage2_mult(1000.0, 6.0), 6.0);
+    }
+
+    #[tokio::test]
+    async fn partial_request_survives_select_cancellation_at_every_byte() {
+        for &version in lixun_ipc::SUPPORTED_VERSIONS {
+            let (mut client, mut server) = tokio::io::duplex(256);
+            let payload = lixun_ipc::encode_request_for_version(version, &Request::Status).unwrap();
+            let mut frame = BytesMut::new();
+            frame.put_u32(2 + payload.len() as u32);
+            frame.put_u16(version);
+            frame.put_slice(&payload);
+            let mut buf = Vec::new();
+            for byte in &frame[..frame.len() - 1] {
+                client.write_u8(*byte).await.unwrap();
+                // Simulate another select! branch completing after a partial read.
+                let mut read = std::pin::pin!(read_request(&mut server, &mut buf));
+                assert!(futures::poll!(read.as_mut()).is_pending());
+            }
+            client.write_u8(*frame.last().unwrap()).await.unwrap();
+            client.write_all(&frame).await.unwrap();
+            client.shutdown().await.unwrap();
+            for _ in 0..2 {
+                let (got, request) = read_request(&mut server, &mut buf).await.unwrap().unwrap();
+                assert_eq!(got, version);
+                assert!(matches!(request, Request::Status));
+            }
+            assert!(read_request(&mut server, &mut buf).await.unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn oversized_search_replies_preserve_the_terminal_epoch() {
+        let chunk = |phase| Response::SearchChunk {
+            epoch: 42,
+            phase,
+            hits: vec![mk_hit(&"a".repeat(500), 1.0)],
+            calculation: None,
+            top_hit: None,
+            explanations: vec![],
+            claimed: false,
+        };
+        for &version in lixun_ipc::SUPPORTED_VERSIONS {
+            assert!(
+                encode_reply(version, &chunk(lixun_ipc::Phase::Initial), 128)
+                    .unwrap()
+                    .is_none()
+            );
+            let bytes = encode_reply(version, &chunk(lixun_ipc::Phase::Final), 128)
+                .unwrap()
+                .unwrap();
+            let Response::Error(message) = lixun_ipc::decode_response(version, &bytes).unwrap()
+            else {
+                panic!("missing frame error")
+            };
+            assert_eq!(Response::search_error_epoch(&message), Some(42));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_and_timed_out_searches_send_one_terminal_error() {
+        for stall in [false, true] {
+            let (tx, mut rx) = mpsc::channel(2);
+            let current = SearchSlot {
+                generation: 1,
+                epoch: 71,
+                cancel: CancellationToken::new(),
+            };
+            let active = Arc::new(tokio::sync::Mutex::new(Some(current.clone())));
+            let work = async {
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                anyhow::bail!("index read failed")
+            };
+            finish_search(
+                work,
+                current,
+                active.clone(),
+                tx,
+                std::time::Duration::from_millis(5),
+            )
+            .await
+            .unwrap();
+            let Some(Response::Error(message)) = rx.recv().await else {
+                panic!("missing search error")
+            };
+            assert_eq!(Response::search_error_epoch(&message), Some(71));
+            assert_eq!(message.contains("timed out"), stall);
+            assert!(rx.recv().await.is_none());
+            assert!(active.lock().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn hidden_candidates_are_replaced_before_the_final_limit() {
+        let mut hidden = Blocklist::default();
+        hidden.set_hidden("hidden", true);
+        let pairs = [
+            mk_hit("hidden", 3.0),
+            mk_hit("visible", 2.0),
+            mk_hit("other", 1.0),
+        ]
+        .into_iter()
+        .map(plugin_hit_with_breakdown)
+        .collect();
+        let (hits, _, _, explanations, _) = process_search_chunk(
+            None,
+            1,
+            pairs,
+            lixun_fusion::Phase::Final,
+            true,
+            &CancellationToken::new(),
+            "visible",
+            &Arc::default(),
+            &Arc::default(),
+            &Arc::new(RwLock::new(hidden)),
+            &Arc::new(config::Config::default()),
+            &Arc::new(lixun_indexer::SourceRegistry::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.0, "visible");
+        assert_eq!(explanations.len(), 1);
     }
 
     #[test]

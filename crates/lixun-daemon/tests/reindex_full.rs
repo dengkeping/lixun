@@ -34,6 +34,7 @@ fn test_config(root: std::path::PathBuf, state_dir: std::path::PathBuf) -> Confi
         gui: GuiConfig::default(),
         extract: ExtractConfig::default(),
         ocr: OcrConfig::default(),
+        ocr_overrides: Default::default(),
         impact: ImpactConfig::default(),
         search: lixun_daemon::config::SearchConfig::default(),
         state_dir,
@@ -156,4 +157,33 @@ async fn rebuild_reconciles_committed_files_and_keeps_an_offline_root() {
     std::fs::rename(&root, tmp.path().join("offline")).unwrap();
     rebuild().await;
     assert_eq!(search.all_doc_ids().await.unwrap(), [keep_id].into());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_start_reconciles_files_added_outside_the_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    let state = tmp.path().join("state");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::create_dir(&state).unwrap();
+    let index =
+        lixun_index::LixunIndex::create_or_open(state.join("index"), Default::default()).unwrap();
+    let (tx, search, _writer) = spawn_writer_service(index).unwrap();
+    let config = test_config(root.clone(), state.clone());
+    let sources = lixun_daemon::sources_glue::SourcesGlue::new(std::sync::Arc::new(config));
+    let registry = lixun_indexer::SourceRegistry::new();
+
+    // A targeted refresh, like a watcher event, writes the index alone.
+    let file = root.join("temporary.txt");
+    std::fs::write(&file, b"temporary contents").unwrap();
+    indexer::reindex_paths(&tx, &sources, std::slice::from_ref(&file))
+        .await
+        .unwrap();
+    assert_eq!(search.document_count(), 1);
+    assert!(Manifest::load(&state).is_empty());
+    std::fs::remove_file(file).unwrap();
+    indexer::run_incremental(&tx, &search, &sources, &registry, &state, false)
+        .await
+        .unwrap();
+    assert_eq!(search.document_count(), 0);
 }

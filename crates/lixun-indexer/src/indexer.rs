@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::index_service::{IndexMutationTx, Mutation, SearchHandle};
-use crate::registry::SourceRegistry;
+use crate::registry::{SourceInstance, SourceRegistry};
 use crate::sources_api::IndexerSources;
 use crate::writer_sink::WriterSink;
 
@@ -29,11 +29,8 @@ pub async fn reindex_full(
     indexed_ids: HashSet<String>,
 ) -> Result<ReindexOutcome> {
     let mut manifest = Manifest::load(state_dir);
-    for id in indexed_ids {
-        if let Some(path) = id.strip_prefix("fs:") {
-            manifest.update(path.to_owned(), i64::MIN);
-        }
-    }
+    manifest.include_indexed_paths(&indexed_ids);
+    drop(indexed_ids);
     let (fs_count, manifest, deleted, policy) = {
         let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<Vec<Document>>(2);
         let fs_source = config.build_fs_source()?;
@@ -65,7 +62,8 @@ pub async fn reindex_full(
     mutation_tx
         .send(Mutation::ReconcileFiles(deleted, policy))
         .await?;
-    let other_count = reindex_non_fs_from_registry(mutation_tx, registry, false).await?;
+    let other_count =
+        reindex_non_fs_from_registry(mutation_tx, registry, ReindexReason::Manual).await?;
     mutation_tx.commit_now().await?;
     manifest.save_checked(state_dir)?;
 
@@ -164,22 +162,18 @@ pub async fn run_incremental(
         let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<Vec<Document>>(2);
         let fs_source = config.build_fs_source()?;
         let policy = Box::new(fs_source.path_policy());
-        let indexed_ids_cloned = indexed_ids.clone();
         let manifest_for_walk = std::mem::take(&mut manifest);
         let runtime = tokio::runtime::Handle::current();
 
         let walk_task = tokio::task::spawn_blocking(move || -> Result<(Manifest, Vec<String>)> {
             let mut manifest = manifest_for_walk;
-            let deleted = fs_source.index_incremental_batched(
-                &mut manifest,
-                &indexed_ids_cloned,
-                |docs| {
+            let deleted =
+                fs_source.index_incremental_batched(&mut manifest, &indexed_ids, |docs| {
                     runtime
                         .block_on(batch_tx.send(docs))
                         .map_err(|_| anyhow::anyhow!("indexer consumer closed"))?;
                     Ok(())
-                },
-            )?;
+                })?;
             Ok((manifest, deleted))
         });
 
@@ -218,15 +212,12 @@ pub async fn run_incremental(
         fs_count
     };
 
-    let other_count = if rebuilt_from_scratch {
-        reindex_non_fs_from_registry(mutation_tx, registry, true).await?
+    let reason = if rebuilt_from_scratch {
+        ReindexReason::SchemaWipe
     } else {
-        tracing::info!(
-            "Incremental indexer: skipping non-fs reindex_full (warm start, {} instance(s) will catch up via on_fs_events/on_tick)",
-            registry.instances.len()
-        );
-        0
+        ReindexReason::Startup
     };
+    let other_count = reindex_non_fs_from_registry(mutation_tx, registry, reason).await?;
 
     if rebuilt_from_scratch {
         // The manifest retains entries on unavailable mounts. A staging
@@ -248,10 +239,39 @@ pub async fn run_incremental(
     Ok((fs_count, other_count))
 }
 
+#[derive(Clone, Copy)]
+enum ReindexReason {
+    Manual,
+    SchemaWipe,
+    Startup,
+}
+
+impl ReindexReason {
+    fn includes(self, instance: &SourceInstance) -> bool {
+        if instance.source.uses_filesystem_indexer() {
+            return false;
+        }
+        match self {
+            Self::Manual => true,
+            Self::Startup => instance.source.reconcile_on_startup(),
+            Self::SchemaWipe => {
+                let enabled = instance.source.reindex_on_schema_wipe();
+                if !enabled {
+                    tracing::info!(
+                        "Source instance {} opts out of schema-wipe reindex (explicit `lixun reindex` required)",
+                        instance.instance_id
+                    );
+                }
+                enabled
+            }
+        }
+    }
+}
+
 async fn reindex_non_fs_from_registry(
     mutation_tx: &IndexMutationTx,
     registry: &SourceRegistry,
-    after_schema_wipe: bool,
+    reason: ReindexReason,
 ) -> Result<usize> {
     let writer_sink: Arc<dyn MutationSink> = Arc::new(WriterSink::new(mutation_tx.clone()));
     let counter = Arc::new(AtomicUsize::new(0));
@@ -260,17 +280,12 @@ async fn reindex_non_fs_from_registry(
         Arc::clone(&counter),
     ));
 
+    let mut ran = false;
     for inst in &registry.instances {
-        if inst.source.kind() == "fs" {
+        if !reason.includes(inst) {
             continue;
         }
-        if after_schema_wipe && !inst.source.reindex_on_schema_wipe() {
-            tracing::info!(
-                "Source instance {} opts out of schema-wipe reindex (explicit `lixun reindex` required)",
-                inst.instance_id
-            );
-            continue;
-        }
+        ran = true;
         let instance_id = inst.instance_id.clone();
         let state_dir = inst.state_dir.clone();
         let source = Arc::clone(&inst.source);
@@ -286,7 +301,13 @@ async fn reindex_non_fs_from_registry(
             let r = source.reindex_full(&ctx, sink_for_task.as_ref());
             let _ = tx.send(r);
         });
-        rx.await??;
+        if let Err(error) = rx.await? {
+            if matches!(reason, ReindexReason::Startup) {
+                tracing::warn!(instance = %inst.instance_id, %error, "startup reconciliation failed");
+                continue;
+            }
+            return Err(error);
+        }
         mutation_tx.applied().await?;
         let emitted = counter.load(Ordering::Relaxed) - before;
         tracing::info!(
@@ -296,6 +317,10 @@ async fn reindex_non_fs_from_registry(
         );
     }
 
+    if ran && matches!(reason, ReindexReason::Startup) {
+        // A source can emit only deletions, without contributing upserts.
+        mutation_tx.commit_now().await?;
+    }
     Ok(counter.load(Ordering::Relaxed))
 }
 
@@ -349,6 +374,14 @@ mod tests {
     }
 
     impl IndexerSource for StubSource {
+        fn uses_filesystem_indexer(&self) -> bool {
+            self.kind == "walk"
+        }
+
+        fn reconcile_on_startup(&self) -> bool {
+            self.kind == "startup" || self.kind == "walk"
+        }
+
         fn reindex_on_schema_wipe(&self) -> bool {
             false
         }
@@ -413,19 +446,46 @@ mod tests {
             }),
         });
         assert_eq!(
-            reindex_non_fs_from_registry(&tx, &registry, true)
+            reindex_non_fs_from_registry(&tx, &registry, ReindexReason::SchemaWipe)
                 .await
                 .unwrap(),
             0
         );
         assert_eq!(
-            reindex_non_fs_from_registry(&tx, &registry, false)
+            reindex_non_fs_from_registry(&tx, &registry, ReindexReason::Manual)
                 .await
                 .unwrap(),
             1
         );
         tx.commit_now().await.unwrap();
         assert!(search.all_doc_ids().await.unwrap().contains("archive:1"));
+    }
+
+    #[tokio::test]
+    async fn warm_start_reconciles_only_opted_in_non_filesystem_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index =
+            lixun_index::LixunIndex::create_or_open(tmp.path(), Default::default()).unwrap();
+        let (tx, search, _writer) = crate::index_service::spawn_writer_service(index).unwrap();
+        let mut registry = SourceRegistry::new();
+        for kind in ["walk", "startup", "archive"] {
+            registry.instances.push(crate::registry::SourceInstance {
+                instance_id: kind.into(),
+                state_dir: tmp.path().to_owned(),
+                source: Arc::new(StubSource {
+                    kind,
+                    emitted_for: Mutex::new(Vec::new()),
+                }),
+            });
+        }
+        let count = reindex_non_fs_from_registry(&tx, &registry, ReindexReason::Startup)
+            .await
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            search.all_doc_ids().await.unwrap(),
+            HashSet::from(["startup:1".into()])
+        );
     }
 
     #[test]

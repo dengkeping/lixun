@@ -1,5 +1,7 @@
 """Release daemon regression tests on an isolated profile and socket."""
 import argparse
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import json
 import os
 from pathlib import Path
@@ -22,7 +24,7 @@ def until(probe, timeout=65):
     raise AssertionError(f"timed out waiting for {probe}")
 
 
-def exercise(binaries, socket_tests, profile):
+def isolated_profile(profile):
     root = profile / "corpus"
     cfg = profile / "config/lixun/config.toml"
     state = profile / "state/lixun"
@@ -36,6 +38,34 @@ def exercise(binaries, socket_tests, profile):
                DBUS_SESSION_BUS_ADDRESS=f"unix:path={runtime}/no-session-bus", RUST_LOG="lixun=debug")
     for name in ("DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK"):
         env.pop(name, None)
+    return root, cfg, state, runtime, env
+
+
+def rpc_client(runtime):
+    def frames(message):
+        data = json.dumps(message).encode()
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(12)
+            client.connect(str(runtime / "lixun.sock"))
+            client.sendall(struct.pack(">IH", len(data) + 2, 4) + data)
+            with client.makefile("rb") as stream:
+                while True:
+                    size, version = struct.unpack(">IH", stream.read(6))
+                    assert version == 4 and 2 <= size <= 64 * 1024**2
+                    response = json.loads(stream.read(size - 2))
+                    yield response
+                    if not isinstance(response, dict) or response.get("SearchChunk", {}).get("phase") != "Initial":
+                        return
+
+    def rpc(message):
+        return list(frames(message))[-1]
+
+    return rpc
+
+
+def exercise(binaries, socket_tests, profile):
+    root, cfg, state, runtime, env = isolated_profile(profile)
+    rpc = rpc_client(runtime)
     cfg.write_text("[core\n")
     valid = f'[core]\nroots = [{json.dumps(str(root))}]\nexclude_regex = ["/blocked$"]\n[semantic]\nenabled=false\n[ocr]\nenabled=false\n[shell]\nstrict_mode=true\n'
     docs = [root / f"reference-{i}.txt" for i in range(3)]
@@ -59,24 +89,6 @@ def exercise(binaries, socket_tests, profile):
 
     def cli(*args):
         return subprocess.run([binaries / "lixun-cli", *args], env=env, capture_output=True, text=True, timeout=18)
-
-    def frames(message):
-        data = json.dumps(message).encode()
-        with socket.socket(socket.AF_UNIX) as client:
-            client.settimeout(12)
-            client.connect(str(runtime / "lixun.sock"))
-            client.sendall(struct.pack(">IH", len(data) + 2, 4) + data)
-            with client.makefile("rb") as stream:
-                while True:
-                    size, version = struct.unpack(">IH", stream.read(6))
-                    assert version == 4 and 2 <= size <= 64 * 1024**2
-                    response = json.loads(stream.read(size - 2))
-                    yield response
-                    if not isinstance(response, dict) or response.get("SearchChunk", {}).get("phase") != "Initial":
-                        return
-
-    def rpc(message):
-        return list(frames(message))[-1]
 
     def search(query, limit=10, category=None):
         chunk = rpc({"Search": dict(q=query, limit=limit, epoch=1, explain=True, category=category)})["SearchChunk"]
@@ -125,6 +137,14 @@ def exercise(binaries, socket_tests, profile):
             assert rpc({"SetDocHidden": dict(doc_id=hidden, hidden=True)}) == "Ok"
             assert hidden not in search("> echo hiddenfixture")
             assert search("reference", 1, "File")
+            # A warm cache must respect visibility changes before page truncation.
+            for category in (None, "File"):
+                first, = search(allowed, 1, category)
+                assert rpc({"SetDocHidden": dict(doc_id=first, hidden=True)}) == "Ok"
+                replacement, = search(allowed, 1, category)
+                assert replacement != first
+                assert rpc({"SetDocHidden": dict(doc_id=first, hidden=False)}) == "Ok"
+                assert search(allowed, 1, category) == [first]
             daemon.terminate()
             assert daemon.wait(timeout=20) == 0
             for name in ("queries", "frecency", "query_latch"):
@@ -191,11 +211,97 @@ def exercise(binaries, socket_tests, profile):
                     daemon.wait()
 
 
+def exercise_mail_and_apps(binaries, profile):
+    """Check live events and warm-start reconciliation outside the file roots."""
+    root, cfg, _, runtime, env = isolated_profile(profile)
+    rpc = rpc_client(runtime)
+    inbox = profile / "mail"
+    apps = profile / "data/applications"
+    for directory in (apps, inbox / "cur", inbox / "new", inbox / "tmp"):
+        directory.mkdir(parents=True)
+    cfg.write_text(
+        f'[core]\nroots = [{json.dumps(str(root))}]\n[semantic]\nenabled=false\n[ocr]\nenabled=false\n'
+        f'[[maildir]]\nid="fixture-inbox"\npaths=[{json.dumps(str(inbox))}]\n'
+    )
+    date = "Tue, 02 Jan 2024 12:00:00 +0200"
+    desktop = apps / "fixture.desktop"
+
+    def install_app():
+        desktop.write_text("[Desktop Entry]\nType=Application\nName=Appfixture\nExec=true\n")
+
+    def deliver(name):
+        staged = inbox / "tmp" / name
+        staged.write_bytes((
+            f"Subject: Inboxfixture {name}\r\nDate: {date}\r\n"
+            "From: sender@example.invalid\r\nTo: reader@example.invalid\r\n"
+            f"Message-ID: <{name}@example.invalid>\r\n\r\nMailboxpayload {name}\r\n"
+        ).encode())
+        return staged.rename(inbox / "new" / name)
+
+    @contextmanager
+    def running():
+        with (profile / "events.log").open("a") as log:
+            process = subprocess.Popen([binaries / "lixund"], env=env, stdout=log, stderr=log)
+            try:
+                yield
+            finally:
+                process.terminate()
+                try:
+                    assert process.wait(timeout=20) == 0
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                    raise
+
+    def results(q, category):
+        request = dict(q=q, category=category, epoch=1, limit=10, explain=False)
+        return rpc({"Search": request})["SearchChunk"]["hits"]
+
+    def expect(messages, installed):
+        expected = {f"maildir:{path}": f"Inboxfixture {path.name}" for path in messages}
+        app_ids = ["app:fixture.desktop"] if installed else []
+
+        def visible():
+            if rpc("Status")["Status"]["indexed_docs"] != len(messages) + len(app_ids):
+                return False
+            if [h["id"] for h in results("Appfixture", "App")] != app_ids:
+                return False
+            hits = results("Mailboxpayload", "Mail")
+            return hits if {h["id"]: h["title"] for h in hits} == expected else False
+
+        for hit in until(visible, timeout=30):
+            assert hit["source_instance"] == "fixture-inbox"
+            assert hit["secondary_action"] == {"CopyText": {"text": hit["title"]}}
+            assert any(item["verb"] == "Secondary" for item in hit["row_menu"]["items"])
+            assert hit["timestamp"] == int(parsedate_to_datetime(date).timestamp())
+
+    install_app()
+    initial = deliver("initial")
+    with running():
+        expect([initial], True)
+        first = deliver("first")
+        second = deliver("second")
+        expect([initial, first, second], True)
+        desktop.unlink()
+        initial.unlink()
+        expect([first, second], False)
+        install_app()
+        expect([first, second], True)
+
+    # No watcher can observe these changes. Restart with the populated index.
+    desktop.unlink()
+    first.unlink()
+    offline = deliver("offline")
+    with running():
+        expect([second, offline], False)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binaries", type=Path, required=True)
     parser.add_argument("--socket-tests", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="lixun-daemon-test-") as scratch:
+        exercise_mail_and_apps(args.binaries.resolve(), Path(scratch) / "plugins")
         exercise(args.binaries.resolve(), args.socket_tests and args.socket_tests.resolve(), Path(scratch))
     print("Daemon regression checks passed")

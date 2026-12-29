@@ -167,8 +167,7 @@ struct SearchToml {
 }
 
 /// Resolved `[search]` host config (C3a). `web_engine_url` is the
-/// browser search template used by the zero-results fallback (status
-/// button, Enter-on-zero, and the synthetic "Search the web" row).
+/// browser search template used by the empty-state web search button.
 /// Must contain a `{query}` placeholder, replaced with the
 /// URL-encoded query at open time.
 #[derive(Debug, Clone)]
@@ -177,7 +176,7 @@ pub struct SearchConfig {
 }
 
 /// Default web-search engine template. A browser is only ever opened
-/// on explicit user activation (button click / Enter on the web row).
+/// when the user activates the web search button.
 pub const DEFAULT_WEB_ENGINE_URL: &str = "https://duckduckgo.com/?q={query}";
 
 impl Default for SearchConfig {
@@ -227,6 +226,18 @@ struct OcrToml {
     max_cpu_pressure_avg10: Option<f32>,
     nice_level: Option<i32>,
     io_class_idle: Option<bool>,
+    content_filter: Option<ContentFilterConfig>,
+}
+
+/// Which profile-controlled settings were explicitly supplied, even
+/// when their values happened to equal the startup profile's defaults.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct OcrOverrides {
+    interval: bool,
+    jobs: bool,
+    adaptive: bool,
+    nice: bool,
+    io: bool,
 }
 
 /// Wire-format mirror of [`ImpactConfig`]. Every field is optional so
@@ -595,6 +606,7 @@ pub struct Config {
     pub gui: GuiConfig,
     pub extract: ExtractConfig,
     pub ocr: OcrConfig,
+    pub ocr_overrides: OcrOverrides,
     pub impact: ImpactConfig,
     pub search: SearchConfig,
     pub state_dir: PathBuf,
@@ -667,11 +679,9 @@ impl From<BlurToml> for BlurMode {
 ///
 /// * `Window` (default): the preview is a normal WM-managed
 ///   xdg-toplevel — freely draggable, tileable, and targetable by
-///   WM rules (app-id `app.lixun.preview`). Tradeoff: the launcher
-///   is an overlay-layer surface and always stacks above the
-///   preview wherever the two overlap; the launcher tucks against
-///   the left screen edge during preview mode to minimise the
-///   initial overlap.
+///   WM rules (app-id `app.lixun.preview`). The launcher stays in place.
+///   On the same output it hides while its bounds intersect the preview's
+///   estimated centered position. Wayland leaves the actual position to the WM.
 /// * `Overlay`: the preview joins the launcher's compositor-overlay
 ///   layer, anchored beside it at the right screen edge. Deterministic
 ///   side-by-side layout; recommended on tiling compositors
@@ -813,6 +823,7 @@ impl Default for Config {
             gui: GuiConfig::default(),
             extract: ExtractConfig::default(),
             ocr: OcrConfig::default(),
+            ocr_overrides: OcrOverrides::default(),
             impact: ImpactConfig::default(),
             search: SearchConfig::default(),
             state_dir: state_dir(),
@@ -1085,11 +1096,7 @@ impl Config {
         // existing behaviour for `enabled`, `languages`, `timeout_secs`,
         // `min_image_side_px`, `max_pages_per_pdf`, and
         // `max_cpu_pressure_avg10` is preserved.
-        cfg.ocr.worker_interval_secs = profile_seed.ocr_worker_interval.as_secs();
-        cfg.ocr.jobs_per_tick = profile_seed.ocr_jobs_per_tick as u32;
-        cfg.ocr.adaptive_throttle = profile_seed.ocr_adaptive_throttle;
-        cfg.ocr.nice_level = profile_seed.ocr_nice_level;
-        cfg.ocr.io_class_idle = profile_seed.ocr_io_class_idle;
+        cfg.ocr = cfg.ocr_for_profile(&profile_seed);
         if let Some(ocr) = parsed.ocr {
             cfg.apply_ocr(ocr);
         }
@@ -1269,7 +1276,38 @@ impl Config {
         }
     }
 
+    fn ocr_for_profile(&self, profile: &ImpactProfile) -> OcrConfig {
+        let mut ocr = self.ocr.clone();
+        let pinned = self.ocr_overrides;
+        if !pinned.interval {
+            ocr.worker_interval_secs = profile.ocr_worker_interval.as_secs();
+        }
+        if !pinned.jobs {
+            ocr.jobs_per_tick = profile.ocr_jobs_per_tick as u32;
+        }
+        if !pinned.adaptive {
+            ocr.adaptive_throttle = profile.ocr_adaptive_throttle;
+        }
+        if !pinned.nice {
+            ocr.nice_level = profile.ocr_nice_level;
+        }
+        if !pinned.io {
+            ocr.io_class_idle = profile.ocr_io_class_idle;
+        }
+        ocr
+    }
+
     fn apply_ocr(&mut self, ocr: OcrToml) {
+        self.ocr_overrides = OcrOverrides {
+            interval: ocr.worker_interval_secs.is_some(),
+            jobs: ocr.jobs_per_tick.is_some(),
+            adaptive: ocr.adaptive_throttle.is_some(),
+            nice: ocr.nice_level.is_some(),
+            io: ocr.io_class_idle.is_some(),
+        };
+        if let Some(filter) = ocr.content_filter {
+            self.ocr.content_filter = filter;
+        }
         if let Some(v) = ocr.enabled {
             self.ocr.enabled = v;
         }
@@ -1383,7 +1421,19 @@ impl Config {
     }
 
     pub fn resolved_profile(&self) -> ImpactProfile {
-        ImpactProfile::from_level(self.impact.level, num_cpus::get())
+        self.profile_for_level(self.impact.level)
+    }
+
+    /// Publish the effective OCR settings to both the worker and impact CLI.
+    pub fn profile_for_level(&self, level: SystemImpact) -> ImpactProfile {
+        let mut profile = ImpactProfile::from_level(level, num_cpus::get());
+        let ocr = self.ocr_for_profile(&profile);
+        profile.ocr_worker_interval = std::time::Duration::from_secs(ocr.worker_interval_secs);
+        profile.ocr_jobs_per_tick = ocr.jobs_per_tick as usize;
+        profile.ocr_adaptive_throttle = ocr.adaptive_throttle;
+        profile.ocr_nice_level = ocr.nice_level;
+        profile.ocr_io_class_idle = ocr.io_class_idle;
+        profile
     }
 
     /// Write `level = "<lowercase>"` into the `[impact]` table of
@@ -1657,6 +1707,41 @@ mod tests {
         assert_eq!(cfg_high.ocr.nice_level, 19);
         let cfg_ok = Config::from_toml_str("[ocr]\nnice_level = 10\n").unwrap();
         assert_eq!(cfg_ok.ocr.nice_level, 10);
+    }
+
+    #[test]
+    fn profile_changes_preserve_explicit_ocr_settings_and_filter() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [ocr]
+            worker_interval_secs = 0
+            adaptive_throttle = false
+            nice_level = 25
+            io_class_idle = false
+            [ocr.content_filter]
+            enabled = false
+            min_text_components = 14
+        "#,
+        )
+        .unwrap();
+        let low = ImpactProfile::from_level(SystemImpact::Low, 4);
+        let effective = cfg.profile_for_level(SystemImpact::Low);
+        assert_eq!(effective.ocr_nice_level, 19);
+        assert_eq!(effective.ocr_worker_interval.as_secs(), 1);
+        assert!(!effective.ocr_adaptive_throttle);
+        let ocr = cfg.ocr_for_profile(&low);
+        assert_eq!(ocr.worker_interval_secs, 1);
+        assert_eq!(ocr.nice_level, 19);
+        assert!(!ocr.adaptive_throttle);
+        assert!(!ocr.io_class_idle);
+        assert_eq!(ocr.jobs_per_tick as usize, low.ocr_jobs_per_tick);
+        assert!(!ocr.content_filter.enabled);
+        assert_eq!(ocr.content_filter.min_text_components, 14);
+        let cfg = Config::from_toml_str("[ocr]\njobs_per_tick = 3").unwrap();
+        let ocr = cfg.ocr_for_profile(&low);
+        assert_eq!(ocr.jobs_per_tick, 3);
+        assert_eq!(ocr.adaptive_throttle, low.ocr_adaptive_throttle);
+        assert_eq!(ocr.worker_interval_secs, low.ocr_worker_interval.as_secs());
     }
 
     #[test]

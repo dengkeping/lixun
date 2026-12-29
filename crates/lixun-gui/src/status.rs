@@ -14,15 +14,12 @@ pub(crate) struct StatusBar {
     /// stale timeout must not collapse a newer loading/empty/error
     /// state that replaced the toast within its 1.5 s lifetime.
     epoch: std::rc::Rc<std::cell::Cell<u64>>,
-    /// `[search] web_engine_url` template (C3a): the browser search
-    /// URL with a `{query}` placeholder, shared by the "Search the
-    /// web" button, the keymap's Enter-on-zero fallback, and the
-    /// synthetic web-search row.
+    result_hints: gtk::Label,
     web_engine_url: String,
 }
 
 impl StatusBar {
-    pub(crate) fn new(web_engine_url: String) -> Self {
+    pub(crate) fn new(web_engine_url: String, result_hints: gtk::Label) -> Self {
         let revealer = gtk::Revealer::new();
         revealer.set_widget_name("lixun-status");
         revealer.set_transition_type(gtk::RevealerTransitionType::Crossfade);
@@ -54,16 +51,12 @@ impl StatusBar {
             content,
             epoch: std::rc::Rc::new(std::cell::Cell::new(0)),
             web_engine_url,
+            result_hints,
         }
     }
 
     pub(crate) fn widget(&self) -> &gtk::Revealer {
         &self.revealer
-    }
-
-    /// The resolved web-search URL template ({query} placeholder).
-    pub(crate) fn web_search_url(&self) -> &str {
-        &self.web_engine_url
     }
 
     fn clear(&self) {
@@ -157,29 +150,25 @@ impl StatusBar {
         self.announce("Search daemon isn't responding");
     }
 
-    pub(crate) fn show_empty(&self, query: &str) {
-        self.show_empty_with_note(query, None);
+    pub(crate) fn show_empty(&self) {
+        self.show_empty_with_note(None, None);
     }
 
     /// Empty state with an optional trailing annotation line — used
     /// by the zero-hit path to disclose that semantic search is
     /// configured but its worker is down (F6), so "No results" is not
     /// mistaken for an authoritative full-index answer.
-    pub(crate) fn show_empty_with_note(&self, query: &str, note: Option<&str>) {
+    pub(crate) fn show_empty_with_note(&self, web_query: Option<&str>, note: Option<&str>) {
         self.clear();
-        let text = if query.is_empty() {
-            "No results".to_string()
-        } else {
-            format!("No results for \u{201C}{}\u{201D}", query)
-        };
+        let text = "No local results";
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        let label = gtk::Label::new(Some(&text));
+        let label = gtk::Label::new(Some(text));
         add_css_class(&label, "lixun-status-label");
         label.set_hexpand(true);
         label.set_halign(gtk::Align::Start);
         row.append(&label);
 
-        if !query.is_empty() {
+        if let Some(query) = web_query {
             let button = gtk::Button::with_label("Search the web");
             add_css_class(&button, "lixun-status-action");
             let q = query.to_string();
@@ -193,7 +182,7 @@ impl StatusBar {
         let column = gtk::Box::new(gtk::Orientation::Vertical, 2);
         column.set_hexpand(true);
         column.append(&row);
-        let mut announced = text.clone();
+        let mut announced = text.to_owned();
         if let Some(note) = note {
             let note_label = gtk::Label::new(Some(note));
             add_css_class(&note_label, "lixun-status-label");
@@ -213,13 +202,9 @@ impl StatusBar {
     /// Category-aware empty state (R5): a chip filter yielded zero
     /// rows. Names the active category so the void is explained
     /// ("No mail results for …") instead of silent.
-    pub(crate) fn show_empty_filtered(&self, category_label: &str, query: &str) {
+    pub(crate) fn show_empty_filtered(&self, category_label: &str) {
         self.clear();
-        let text = if query.is_empty() {
-            format!("No {category_label} results")
-        } else {
-            format!("No {category_label} results for \u{201c}{query}\u{201d}")
-        };
+        let text = format!("No {category_label} results");
         let label = gtk::Label::new(Some(&text));
         add_css_class(&label, "lixun-status-label");
         label.set_hexpand(true);
@@ -231,11 +216,13 @@ impl StatusBar {
         self.announce(&text);
     }
 
-    /// Persistent dimmed key-hint line shown while results are
-    /// visible (O3): built by the caller from the LIVE resolved
-    /// keybindings so user rebinds display truthfully. Unlike the
-    /// other states it is not announced — it is passive chrome, and
-    /// announcing it after every result render would spam readers.
+    pub(crate) fn show_result_hints(&self) {
+        self.clear();
+        self.content.append(&self.result_hints);
+        self.revealer.set_visible(true);
+        self.revealer.set_reveal_child(true);
+    }
+
     pub(crate) fn show_hints(&self, hints: &str) {
         self.clear();
         let label = gtk::Label::new(Some(hints));
@@ -315,9 +302,7 @@ impl StatusBar {
 }
 
 /// Render the web-search URL for `query` from the configured
-/// `{query}`-placeholder template. Shared by every web-search path
-/// (status button, Enter-on-zero, synthetic row) so all build the
-/// identical URL.
+/// `{query}`-placeholder template.
 pub(crate) fn web_search_url_for(template: &str, query: &str) -> String {
     let encoded = urlencode(query);
     if template.contains("{query}") {

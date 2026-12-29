@@ -5,7 +5,7 @@
 //!   2. supervisor handshakes and serves an empty-corpus search
 //!   3. supervisor restarts after the worker is killed
 //!
-//! Requires the worker binary at `target/release/lixun-semantic-worker`.
+//! Set `LIXUN_TEST_WORKER_BINARY` to select a build, or build the release worker.
 //! Phase 1's tests already build it; this file panics with a clear
 //! message if it is missing.
 
@@ -20,6 +20,9 @@ use lixun_sources::{PluginBuildContext, PluginFactory};
 use tokio::time::{sleep, timeout};
 
 fn worker_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("LIXUN_TEST_WORKER_BINARY") {
+        return PathBuf::from(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir)
         .parent()

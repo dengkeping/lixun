@@ -12,6 +12,7 @@ path = "src/lib.rs"
 lixun-core = { path = "../lixun-core" }
 lixun-sources = { path = "../lixun-sources" }
 anyhow.workspace = true
+html2text = "0.12"
 mailparse = "0.15"
 serde.workspace = true
 toml = "0.8"

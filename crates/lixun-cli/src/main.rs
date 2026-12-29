@@ -93,28 +93,44 @@ async fn send_request(req: Request) -> Result<Response> {
 }
 
 async fn run_search(query: String, limit: u32, explain: bool) -> Result<Response> {
-    let mut stream = open_daemon_stream().await?;
-    write_request(
-        &mut stream,
-        &Request::Search {
-            q: query,
-            limit,
-            explain,
-            epoch: 1,
-            category: None,
-        },
-    )
-    .await?;
+    tokio::time::timeout(lixun_ipc::SEARCH_CLIENT_TIMEOUT, async {
+        let mut stream = open_daemon_stream().await?;
+        write_request(
+            &mut stream,
+            &Request::Search {
+                q: query,
+                limit,
+                explain,
+                epoch: 1,
+                category: None,
+            },
+        )
+        .await?;
+        read_final_search(&mut stream).await
+    })
+    .await
+    .context("timed out waiting for search results")?
+}
 
+/// Both CLI views use a fresh connection for one query. Initial is a
+/// provisional snapshot, and Final replaces it even if it is empty.
+async fn read_final_search(stream: &mut UnixStream) -> Result<Response> {
     loop {
-        let frame = read_response_frame(&mut stream).await?;
+        let frame = read_response_frame(stream).await?;
         match frame {
             Response::SearchChunk {
                 phase: Phase::Initial,
+                epoch: 1,
                 ..
             } => continue,
+            Response::SearchChunk {
+                phase: Phase::Final,
+                epoch: 1,
+                ..
+            } => return Ok(frame),
             Response::Error(message) => anyhow::bail!("{message}"),
-            other => return Ok(other),
+            Response::Cancelled { .. } => anyhow::bail!("search cancelled"),
+            _ => anyhow::bail!("unexpected search response"),
         }
     }
 }
@@ -337,14 +353,18 @@ async fn main() -> Result<()> {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
-    let plugin_verbs: Vec<CliVerb> = match send_request(Request::EnumeratePlugins).await {
-        Ok(Response::PluginManifest(manifest)) => manifest.verbs,
-        Ok(Response::PluginError(msg)) => {
+    let plugin_verbs: Vec<CliVerb> = match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        send_request(Request::EnumeratePlugins),
+    )
+    .await
+    {
+        Ok(Ok(Response::PluginManifest(manifest))) => manifest.verbs,
+        Ok(Ok(Response::PluginError(msg))) => {
             eprintln!("warning: plugin enumeration error: {msg}");
             Vec::new()
         }
-        Ok(_) => Vec::new(),
-        Err(_) => Vec::new(),
+        _ => Vec::new(),
     };
 
     let cmd = root_command(&plugin_verbs);
@@ -1037,32 +1057,16 @@ async fn refresh_dashboard_status(app: &mut dashboard::App) -> bool {
 
 async fn run_dashboard_search(app: &mut dashboard::App, limit: u32) {
     app.search_pending = false;
-    if let Ok(mut s) = open_daemon_stream().await {
-        let _ = write_request(
-            &mut s,
-            &Request::Search {
-                q: app.query_input.clone(),
-                limit,
-                explain: false,
-                epoch: 1,
-                category: None,
-            },
-        )
-        .await;
-
-        let mut results = Vec::new();
-        while let Ok(frame) = read_response_frame(&mut s).await {
-            match frame {
-                Response::SearchChunk { hits, phase, .. } => {
-                    results.extend(hits);
-                    if phase == Phase::Final {
-                        break;
-                    }
-                }
-                _ => break,
-            }
+    match run_search(app.query_input.clone(), limit, false).await {
+        Ok(Response::SearchChunk { hits, .. }) => app.set_search_results(hits),
+        Err(error) => {
+            app.set_search_results(Vec::new());
+            app.push_log_message(
+                format!("Search failed: {error}"),
+                dashboard::LogLevel::Error,
+            );
         }
-        app.set_search_results(results);
+        Ok(_) => unreachable!("read_final_search validates the terminal response"),
     }
 }
 
@@ -1109,6 +1113,53 @@ fn follow_dashboard_logs(
 mod tests {
     use super::*;
     use lixun_ipc::{OcrStats, SemanticWorkerState};
+
+    async fn send_test_response(stream: &mut UnixStream, response: Response) {
+        let (version, payload) = lixun_ipc::encode_response(&response).unwrap();
+        stream.write_u32(payload.len() as u32 + 2).await.unwrap();
+        stream.write_u16(version).await.unwrap();
+        stream.write_all(&payload).await.unwrap();
+    }
+
+    fn search_snapshot(phase: Phase) -> Response {
+        Response::SearchChunk {
+            phase,
+            epoch: 1,
+            hits: vec![],
+            calculation: None,
+            top_hit: None,
+            explanations: vec![format!("{phase:?}")],
+            claimed: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn cli_views_use_only_the_final_snapshot() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        send_test_response(&mut server, search_snapshot(Phase::Initial)).await;
+        send_test_response(&mut server, search_snapshot(Phase::Final)).await;
+        server.shutdown().await.unwrap();
+        let Response::SearchChunk {
+            phase,
+            explanations,
+            ..
+        } = read_final_search(&mut client).await.unwrap()
+        else {
+            panic!("missing final result")
+        };
+        assert_eq!(phase, Phase::Final);
+        assert_eq!(explanations, ["Final"]);
+    }
+
+    #[tokio::test]
+    async fn cli_views_surface_errors_after_an_initial_snapshot() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        send_test_response(&mut server, search_snapshot(Phase::Initial)).await;
+        send_test_response(&mut server, Response::search_error(1, "index unavailable")).await;
+        server.shutdown().await.unwrap();
+        let error = read_final_search(&mut client).await.unwrap_err();
+        assert!(error.to_string().contains("index unavailable"));
+    }
 
     #[test]
     fn format_opt_datetime_none_is_never() {

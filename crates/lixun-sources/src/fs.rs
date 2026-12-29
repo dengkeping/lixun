@@ -47,6 +47,8 @@ struct FileMeta {
     path_str: String,
     filename: String,
     mtime: i64,
+    nanos: u32,
+    reuse_indexed_ocr: bool,
     size: u64,
     is_dir: bool,
 }
@@ -179,10 +181,8 @@ impl FsSource {
         }))
         .map_err(|_| anyhow::anyhow!("extractor panicked"))??;
 
-        if result.is_none() {
-            maybe_enqueue_ocr(path, caps, enqueue, body_checker, min_image_side_px);
-        }
-        Ok(result)
+        Ok(result
+            .or_else(|| maybe_enqueue_ocr(path, caps, enqueue, body_checker, min_image_side_px)))
     }
 
     fn build_pool(num_threads: usize) -> rayon::ThreadPool {
@@ -239,6 +239,26 @@ impl FsSource {
         }
     }
 
+    fn extract_document(&self, meta: FileMeta, max_size: u64) -> Document {
+        let result = if meta.is_dir || meta.size > max_size {
+            Ok(None)
+        } else {
+            let checker = self
+                .body_checker
+                .as_deref()
+                .filter(|_| meta.reuse_indexed_ocr);
+            Self::extract_content(
+                &meta.path,
+                &self.caps,
+                self.ocr_enqueue.as_deref(),
+                checker,
+                self.min_image_side_px,
+            )
+        };
+        let failed = result.is_err();
+        Self::build_document(meta, result.unwrap_or_default(), failed)
+    }
+
     const BATCH_SIZE: usize = 2000;
 
     pub fn index_incremental(
@@ -265,7 +285,7 @@ impl FsSource {
     {
         let max_size = self.max_file_size_mb * 1024 * 1024;
 
-        let (mut changed_metas, deleted_ids) = self.scan_manifest(manifest, indexed_ids);
+        let (changed_metas, deleted_ids) = self.scan_manifest(manifest, indexed_ids);
 
         for path in &deleted_ids {
             manifest.remove(path.strip_prefix("fs:").unwrap());
@@ -294,55 +314,29 @@ impl FsSource {
         let total = changed_metas.len();
         let mut extract_fails: u64 = 0;
         let mut processed: usize = 0;
-        let caps = Arc::clone(&self.caps);
-        let enqueue = self.ocr_enqueue.clone();
-        let body_checker = self.body_checker.clone();
-        let min_image_side_px = self.min_image_side_px;
-        while !changed_metas.is_empty() {
-            let take_n = Self::BATCH_SIZE.min(changed_metas.len());
-            let chunk: Vec<FileMeta> = changed_metas.drain(..take_n).collect();
-            let caps_loop = Arc::clone(&caps);
-            let enqueue_loop = enqueue.clone();
-            let body_checker_loop = body_checker.clone();
-            let docs: Vec<Document> = pool.install(|| {
+        let mut remaining = changed_metas.into_iter();
+        while !remaining.as_slice().is_empty() {
+            let chunk: Vec<_> = remaining.by_ref().take(Self::BATCH_SIZE).collect();
+            let rows: Vec<_> = pool.install(|| {
                 chunk
                     .into_par_iter()
                     .map(|meta| {
-                        // Directories: skip content extraction (no body
-                        // to extract, only name is indexed for matching).
-                        let (body, extract_fail) = if meta.is_dir {
-                            (None, false)
-                        } else if meta.size <= max_size {
-                            let enq_ref =
-                                enqueue_loop.as_ref().map(|a| a.as_ref() as &dyn OcrEnqueue);
-                            let body_ref = body_checker_loop
-                                .as_ref()
-                                .map(|a| a.as_ref() as &dyn HasBody);
-                            match Self::extract_content(
-                                &meta.path,
-                                &caps_loop,
-                                enq_ref,
-                                body_ref,
-                                min_image_side_px,
-                            ) {
-                                Ok(Some(text)) => (Some(text), false),
-                                Ok(None) => (None, false),
-                                Err(_) => (None, true),
-                            }
-                        } else {
-                            (None, false)
-                        };
-
-                        Self::build_document(meta, body, extract_fail)
+                        let nanos = meta.nanos;
+                        (self.extract_document(meta, max_size), nanos)
                     })
                     .collect()
             });
-
-            for doc in &docs {
-                manifest.update(doc.path.clone(), doc.mtime);
+            let mut docs = Vec::with_capacity(rows.len());
+            for (doc, nanos) in rows {
                 if doc.extract_fail {
+                    // A transient extraction failure must not permanently
+                    // blacklist the current version on future scans.
+                    manifest.update(doc.path.clone(), i64::MIN);
                     extract_fails += 1;
+                } else {
+                    manifest.record_version(doc.path.clone(), doc.mtime, nanos, doc.size);
                 }
+                docs.push(doc);
             }
             processed += docs.len();
             on_batch(docs)?;
@@ -371,6 +365,7 @@ impl FsSource {
         let mut changed_metas: Vec<FileMeta> = Vec::new();
         let mut resurrected: u64 = 0;
 
+        manifest.include_indexed_paths(indexed_ids);
         let offline = manifest.offline_mounts(&self.roots);
         let mut unreadable = offline.clone();
         let policy = self.path_policy();
@@ -402,14 +397,13 @@ impl FsSource {
                     continue;
                 };
 
-                let mtime = metadata
+                let modified = metadata
                     .modified()
-                    .map(|t| {
-                        t.duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0);
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .unwrap_or_default();
+                let mtime = modified.as_secs() as i64;
+                let nanos = modified.subsec_nanos();
 
                 // Canonicalise the path once and reuse the string to
                 // build the doc id. Calling canonical_fs_doc_id(path)
@@ -421,14 +415,18 @@ impl FsSource {
 
                 let doc_id = canonical_fs_doc_id_from_str(&path_str);
                 let in_index = indexed_ids.contains(&doc_id);
-                if manifest.is_unchanged(&path_str, mtime) && in_index {
+                let same_version =
+                    manifest.matches_version(&path_str, mtime, nanos, metadata.len());
+                if same_version && in_index {
                     continue;
                 }
-                if !in_index && manifest.is_unchanged(&path_str, mtime) {
+                if !in_index && same_version {
                     resurrected += 1;
                 }
 
                 changed_metas.push(FileMeta {
+                    nanos,
+                    reuse_indexed_ocr: same_version || manifest.legacy_version(&path_str, mtime),
                     path: path.to_path_buf(),
                     path_str,
                     filename: path
@@ -442,7 +440,8 @@ impl FsSource {
             }
         }
 
-        if resurrected > 0 {
+        // A full rebuild deliberately supplies an empty set to re-read every file.
+        if resurrected > 0 && !indexed_ids.is_empty() {
             tracing::warn!(
                 "Filesystem: {} files were in manifest but missing from index, re-indexing",
                 resurrected
@@ -494,16 +493,17 @@ impl FsSource {
                     continue;
                 };
 
-                let mtime = metadata
+                let modified = metadata
                     .modified()
-                    .map(|t| {
-                        t.duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs() as i64)
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0);
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .unwrap_or_default();
+                let mtime = modified.as_secs() as i64;
+                let nanos = modified.subsec_nanos();
 
                 metas.push(FileMeta {
+                    nanos,
+                    reuse_indexed_ocr: false,
                     path: path.to_path_buf(),
                     path_str: canonical_fs_path_str(path),
                     filename: path
@@ -523,36 +523,10 @@ impl FsSource {
         );
 
         let pool = Self::build_pool(self.rayon_threads);
-        let caps = Arc::clone(&self.caps);
-        let enqueue = self.ocr_enqueue.clone();
-        let body_checker = self.body_checker.clone();
-        let min_image_side_px = self.min_image_side_px;
         let docs: Vec<Document> = pool.install(|| {
             metas
                 .into_par_iter()
-                .map(|meta| {
-                    let (body, extract_fail) = if meta.is_dir {
-                        (None, false)
-                    } else if meta.size <= max_size {
-                        let enq_ref = enqueue.as_ref().map(|a| a.as_ref() as &dyn OcrEnqueue);
-                        let body_ref = body_checker.as_ref().map(|a| a.as_ref() as &dyn HasBody);
-                        match Self::extract_content(
-                            &meta.path,
-                            &caps,
-                            enq_ref,
-                            body_ref,
-                            min_image_side_px,
-                        ) {
-                            Ok(Some(text)) => (Some(text), false),
-                            Ok(None) => (None, false),
-                            Err(_) => (None, true),
-                        }
-                    } else {
-                        (None, false)
-                    };
-
-                    Self::build_document(meta, body, extract_fail)
-                })
+                .map(|meta| self.extract_document(meta, max_size))
                 .collect()
         });
 
@@ -567,6 +541,10 @@ impl FsSource {
 }
 
 impl crate::source::IndexerSource for FsSource {
+    fn uses_filesystem_indexer(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> &'static str {
         "fs"
     }
@@ -611,29 +589,14 @@ impl crate::source::IndexerSource for FsSource {
         }
     }
 
-    fn watch_paths(
-        &self,
-        _ctx: &crate::source::SourceContext,
-    ) -> Result<Vec<crate::source::WatchSpec>> {
-        Ok(self
-            .roots
-            .iter()
-            .map(|p| crate::source::WatchSpec {
-                path: p.clone(),
-                recursive: true,
-            })
-            .collect())
-    }
-
     fn reindex_full(
         &self,
         ctx: &crate::source::SourceContext,
         sink: &dyn crate::source::MutationSink,
     ) -> Result<()> {
-        let manifest_path = ctx.state_dir.join("manifest.json");
-        let _ = std::fs::remove_file(&manifest_path);
-
-        let mut manifest = Manifest::default();
+        // Force extraction with an empty id set while retaining offline
+        // paths and the previous versions needed for recognition reuse.
+        let mut manifest = Manifest::load(ctx.state_dir);
         let empty_ids: HashSet<String> = HashSet::new();
 
         let deleted = self.index_incremental_batched(&mut manifest, &empty_ids, |batch| {
@@ -648,8 +611,7 @@ impl crate::source::IndexerSource for FsSource {
             sink.emit(crate::source::Mutation::Delete { doc_id: id })?;
         }
 
-        manifest.save(ctx.state_dir);
-        Ok(())
+        manifest.save_checked(ctx.state_dir)
     }
 }
 
@@ -688,43 +650,41 @@ fn maybe_enqueue_ocr(
     enqueue: Option<&dyn OcrEnqueue>,
     body_checker: Option<&dyn HasBody>,
     min_image_side_px: u32,
-) {
-    let Some(enqueuer) = enqueue else { return };
-    if !ocr_eligible(path, caps, min_image_side_px) {
-        return;
+) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    if !lixun_extract::ocr::is_ocr_candidate(&ext) {
+        return None;
+    }
+    let tag = lixun_extract::ocr::engine_tag(caps, &caps.tesseract_langs);
+    let key = lixun_extract::cache::key_for_path(path, &tag).ok()?;
+    if let Some(text) = lixun_extract::cache::cached_ocr(&key) {
+        return Some(text);
     }
     let doc_id = canonical_fs_doc_id(path);
-    // DB-16: skip enqueue when a prior OCR pass already populated the
-    // body in Tantivy. Probe errors fall through to enqueue — the
-    // OcrQueue's INSERT OR IGNORE still dedups at the DB layer, so
-    // "re-enqueue on probe failure" is the safe default.
-    if let Some(checker) = body_checker
-        && checker.has_body(&doc_id).unwrap_or(false)
-    {
-        tracing::debug!("ocr enqueue: skipping {doc_id}, body already indexed");
-        return;
-    }
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) => {
-            tracing::warn!("ocr enqueue: stat {} failed: {e}", path.display());
-            return;
-        }
-    };
+    let meta = std::fs::metadata(path).ok()?;
     let mtime = meta
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    if let Err(e) = enqueuer.enqueue(&doc_id, path, mtime, meta.len(), &ext) {
-        tracing::warn!("ocr enqueue for {} failed: {e}", path.display());
+    // Existing installations have OCR text only in the index. When the walk
+    // verified its version, import that body into the versioned OCR cache.
+    if let Some(checker) = body_checker
+        && let Ok(Some(text)) = checker.get_body_if_current(&doc_id, mtime, meta.len())
+    {
+        if let Err(error) = lixun_extract::cache::cache_put_ocr(&key, &text) {
+            tracing::warn!(%error, "could not cache previously recognized text");
+        }
+        return Some(text);
     }
+    let enqueuer = enqueue?;
+    if ocr_eligible(path, caps, min_image_side_px)
+        && let Err(error) = enqueuer.enqueue(&doc_id, path, mtime, meta.len(), &ext)
+    {
+        tracing::warn!(%error, "OCR enqueue failed");
+    }
+    None
 }
 
 #[cfg(test)]
@@ -879,6 +839,17 @@ mod tests {
         fn has_body(&self, doc_id: &str) -> Result<bool> {
             Ok(self.has_body_for.contains(doc_id))
         }
+        fn get_body_if_current(
+            &self,
+            doc_id: &str,
+            _mtime: i64,
+            _size: u64,
+        ) -> Result<Option<String>> {
+            Ok(self
+                .has_body_for
+                .contains(doc_id)
+                .then(|| "recognized text".into()))
+        }
     }
 
     #[test]
@@ -896,14 +867,19 @@ mod tests {
             body.has_body_for.insert(canonical_fs_doc_id(&png));
             let body: Arc<dyn HasBody> = Arc::new(body);
 
-            let _ =
+            let recognized =
                 FsSource::extract_content(&png, &caps, Some(sink.as_ref()), Some(body.as_ref()), 0)
                     .unwrap();
+            assert_eq!(recognized.as_deref(), Some("recognized text"));
             assert!(
                 mock_enq.calls.lock().unwrap().is_empty(),
                 "body already indexed must short-circuit the enqueue",
             );
 
+            let cached =
+                FsSource::extract_content(&png, &caps, Some(sink.as_ref()), None, 0).unwrap();
+            assert_eq!(cached.as_deref(), Some("recognized text"));
+            std::fs::write(&png, b"replacement scan of a different size").unwrap();
             let other_body: Arc<dyn HasBody> = Arc::new(MockHasBody::default());
             let _ = FsSource::extract_content(
                 &png,
@@ -1084,6 +1060,67 @@ mod tests {
             &canonical_fs_doc_id(&alias_png),
             "alias and real paths must map to the same doc_id",
         );
+    }
+
+    #[test]
+    fn incremental_removes_watcher_only_paths_missing_after_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gone.txt");
+        let id = canonical_fs_doc_id(&path);
+        let source = FsSource::new(vec![root.path().into()], vec![], 1);
+        let mut manifest = Manifest::default();
+        let ids = HashSet::from([id.clone(), "other:entry".into()]);
+        let (docs, deleted) = source.index_incremental(&mut manifest, &ids).unwrap();
+        assert!(docs.is_empty());
+        assert_eq!(deleted, vec![id]);
+        assert!(manifest.is_empty());
+    }
+
+    #[test]
+    fn full_reindex_reuses_recognition_but_changed_scan_requires_ocr() {
+        with_isolated_cache(|| {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("scan.png");
+            std::fs::write(&path, b"scan").unwrap();
+            let set_nanos = |nanos| {
+                let time = std::time::UNIX_EPOCH + std::time::Duration::new(1_700_000_000, nanos);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(time)
+                    .unwrap();
+            };
+            set_nanos(10_000);
+            let mut manifest = Manifest::default();
+            manifest.update(canonical_fs_path_str(&path), 1_700_000_000);
+            let queue = Arc::new(MockEnqueue::default());
+            let mut checker = MockHasBody::default();
+            let id = canonical_fs_doc_id(&path);
+            checker.has_body_for.insert(id.clone());
+            let caps = Arc::new(ExtractorCapabilities::all_available_no_timeout());
+            let source = FsSource::new_with_ocr(
+                vec![root.path().into()],
+                vec![],
+                1,
+                caps,
+                Some(queue.clone()),
+            )
+            .with_body_checker(Some(Arc::new(checker)));
+            let (docs, _) = source
+                .index_incremental(&mut manifest, &HashSet::new())
+                .unwrap();
+            assert_eq!(docs[0].body.as_deref(), Some("recognized text"));
+            assert!(queue.calls.lock().unwrap().is_empty());
+            std::fs::write(&path, b"edit").unwrap();
+            set_nanos(20_000);
+            let (changed, _) = source
+                .index_incremental(&mut manifest, &HashSet::from([id]))
+                .unwrap();
+            assert_eq!(changed.len(), 1);
+            assert!(changed[0].body.is_none());
+            assert_eq!(queue.calls.lock().unwrap().len(), 1);
+        });
     }
 
     #[test]

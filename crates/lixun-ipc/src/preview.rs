@@ -111,17 +111,9 @@ pub enum PreviewCommand {
     /// outside preview-mode, launch). Resets the idle timer; if no
     /// further command arrives within 60 s the process self-quits.
     Close { epoch: u64 },
-    /// Hide the preview window from launcher's keyboard input
-    /// (Escape with preview_mode_active=true). Semantically the
-    /// same as `Close`: window hides, process stays warm, idle
-    /// timer scheduled. Distinct variant because the daemon must
-    /// also reply to launcher with `ExitPreviewMode` to reset
-    /// `preview_mode_active`. With `KeyboardMode::None` on the
-    /// preview window (Wayland focus theft fix), all close-by-key
-    /// flows route through the launcher and arrive here. The
-    /// preview's own Escape/Space handlers no longer fire because
-    /// the surface is keyboard-passive — see preview-bin
-    /// `build_window_skeleton`.
+    /// Launcher-initiated dismissal. Hide the window and stay warm.
+    /// The launcher owns its visibility and focus for this transition.
+    /// A Closed acknowledgement must not cause a new Show.
     Hide { epoch: u64 },
     /// Liveness probe. Reserved for future supervision logic; the
     /// preview binary acks with no payload (the daemon notices the
@@ -152,21 +144,10 @@ pub enum PreviewCommand {
     /// destroyed parent via `zxdg_imported_v2.destroy` and emits
     /// [`PreviewEvent::ParentLost`].
     ClearParent,
-    /// Inform the preview process of the launcher's current
-    /// on-screen geometry (monitor + monitor-local rect). The
-    /// preview uses this to decide whether its own window rect on
-    /// the same monitor overlaps the launcher, and if so to emit
-    /// `PreviewEvent::LauncherHideRequest` so the daemon tells
-    /// the launcher to unmap for the duration of the preview
-    /// session.
-    ///
-    /// Sent by the daemon on every `ShowOrUpdate` (so a freshly
-    /// spawned preview always has a rect) and whenever the GUI
-    /// reports a new rect via `Request::LauncherGeometry`. The
-    /// preview treats a missing rect (daemon never received one)
-    /// as "no overlap possible" and leaves the launcher visible.
-    /// To toggle visibility the preview sends
-    /// `PreviewEvent::SetLauncherVisible` back to the daemon.
+    /// Launcher bounds in monitor-local logical pixels. The daemon buffers
+    /// the latest report during startup and forwards subsequent changes.
+    /// The preview uses these bounds to decide visibility on the same
+    /// output. For a WM-managed window it estimates a centered position.
     LauncherGeometry {
         monitor: String,
         x: i32,
@@ -241,20 +222,10 @@ pub enum PreviewEvent {
     /// the daemon clears its cached handle so the next launcher
     /// session re-exports a fresh one.
     ParentLost,
-    /// Preview asks the daemon to show/hide the launcher. Sent
-    /// when the preview detects its own window rect overlaps the
-    /// launcher rect on the same monitor (`visible=false`) and
-    /// again on close/hide to restore it (`visible=true`).
-    ///
-    /// The daemon forwards this as `GuiCommand::Show` /
-    /// `GuiCommand::Hide` to the launcher process. Idempotent:
-    /// the GUI treats redundant transitions as no-ops.
-    ///
-    /// Exists because wlr-layer-shell `Overlay` unconditionally
-    /// stacks above every xdg-toplevel; the preview cannot rise
-    /// visually above the launcher while both are mapped, so the
-    /// remedy is to unmap the launcher for the duration of an
-    /// overlapping preview session.
+    /// Update launcher visibility while a preview is open. The daemon
+    /// forwards `false` as `GuiCommand::SoftHide` to preserve selection and
+    /// preview navigation. If the open preview clears the launcher again,
+    /// `true` restores it. Dismissal is reported separately via `Closed`.
     SetLauncherVisible { visible: bool },
     /// A result-navigation key (Up/Down arrow) pressed while the
     /// preview toplevel holds the seat keyboard (P1 keyboard

@@ -44,6 +44,11 @@ pub fn client_version(versions: &[u16]) -> u16 {
 /// is far above any legitimate request or response.
 pub const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
 
+/// Bound a complete search, including slow optional sources. Leave clients
+/// time to receive the terminal frame even when the daemon hits its deadline.
+pub const SEARCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(50);
+pub const SEARCH_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The default build sends v4 JSON; binary builds send v6 MessagePack.
 /// All builds accept requests in v4, v5 and v6 and reply in the request format.
 #[cfg(feature = "legacy-json-ipc")]
@@ -409,9 +414,8 @@ pub enum Request {
     /// the user presses Escape with `preview_mode_active=true`.
     /// The daemon translates this into `PreviewCommand::Hide` over
     /// the per-process preview socket; the preview hides its
-    /// window, schedules its 60s idle timer, and stays warm. The
-    /// daemon also replies to the launcher with
-    /// `GuiCommand::ExitPreviewMode` to flip the launcher's flag.
+    /// window, schedules its idle timer, and stays warm. The launcher
+    /// updates its own mode so a delayed reply cannot close a new preview.
     PreviewHide,
     /// Hand the launcher's xdg-foreign-v2 export handle to the daemon
     /// so the preview process can transient-parent its xdg-toplevel
@@ -693,6 +697,20 @@ pub enum Response {
     },
 }
 
+impl Response {
+    /// A terminal failure in place of a Final chunk. Use the existing Error
+    /// payload so all three codecs and older CLI clients can read it.
+    pub fn search_error(epoch: u64, detail: &str) -> Self {
+        Self::Error(format!("search[{epoch}]: {detail}"))
+    }
+
+    /// Parse only the reserved prefix, leaving the diagnostic opaque.
+    pub fn search_error_epoch(message: &str) -> Option<u64> {
+        let (epoch, _) = message.strip_prefix("search[")?.split_once("]: ")?;
+        epoch.parse().ok()
+    }
+}
+
 /// Serde-friendly mirror of [`lixun_core::ImpactProfile`]. Lives in
 /// `lixun-ipc` (not `lixun-core`) so `lixun-core` stays dep-light.
 /// `Duration` collapses to `u64` seconds — every value the profile
@@ -873,6 +891,20 @@ pub(crate) fn get_uid_fallback() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_search_errors_keep_epoch_in_every_codec() {
+        for &version in SUPPORTED_VERSIONS {
+            let response = Response::search_error(u64::MAX, "lookup failed: unavailable");
+            let bytes = encode_response_for_version(version, &response).unwrap();
+            let Response::Error(message) = decode_response(version, &bytes).unwrap() else {
+                panic!("expected a legacy-readable error");
+            };
+            assert_eq!(Response::search_error_epoch(&message), Some(u64::MAX));
+        }
+        assert_eq!(Response::search_error_epoch("other error"), None);
+        assert_eq!(Response::search_error_epoch("search[bad]: error"), None);
+    }
 
     #[test]
     fn preview_fragment_and_location_round_trip_in_each_wire_format() {

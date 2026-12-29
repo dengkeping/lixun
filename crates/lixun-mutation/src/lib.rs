@@ -41,6 +41,11 @@ impl MutationBatch {
 /// queue pushes) without stalling the writer task.
 pub trait MutationBroadcaster: Send + Sync {
     fn broadcast(&self, batch: &MutationBatch);
+
+    /// Skip expensive source-wide ID enumeration when no consumer is registered.
+    fn needs_delete_ids(&self) -> bool {
+        true
+    }
 }
 
 /// Default broadcaster used when no consumer is wired in.
@@ -48,6 +53,10 @@ pub struct NoopBroadcaster;
 
 impl MutationBroadcaster for NoopBroadcaster {
     fn broadcast(&self, _batch: &MutationBatch) {}
+
+    fn needs_delete_ids(&self) -> bool {
+        false
+    }
 }
 
 /// Fan-out broadcaster. A panic in one inner broadcaster does not

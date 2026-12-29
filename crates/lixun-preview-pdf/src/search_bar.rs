@@ -124,6 +124,8 @@ impl PdfSearchBar {
         });
         let weak = self.downgrade();
         let key = gtk::EventControllerKey::new();
+        // Handle Shift+Enter before the entry's ordinary activate binding.
+        key.set_propagation_phase(gtk::PropagationPhase::Capture);
         key.connect_key_pressed(move |_c, keyval, _code, state| {
             let Some(this) = weak.upgrade() else {
                 return glib::Propagation::Proceed;

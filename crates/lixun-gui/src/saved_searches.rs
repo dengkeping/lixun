@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::os::unix::fs::DirBuilderExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{
     Arc,
@@ -99,15 +99,34 @@ impl Visits {
             .is_some_and(|r| r.0 == epoch)
     }
 
-    pub(crate) fn finish(&self, epoch: u64, hits: &mut Vec<Hit>) -> Option<VisitSummary> {
+    pub(crate) fn remember(&self, epoch: u64, hits: &[Hit]) {
         let ids: BTreeSet<_> = hits
             .iter()
             .filter(|h| !matches!(h.action, Action::ReplaceQuery { .. }))
             .map(|h| h.id.0.clone())
             .collect();
-        let request = self.requested.take();
-        let note = request.filter(|r| r.0 == epoch).map(|(_, path, only)| {
-            match record_visit(&path, &ids) {
+        *self.last.borrow_mut() = Some((epoch, ids));
+    }
+
+    pub(crate) fn resume(&self, previous: u64, next: u64) {
+        if let Some((epoch, _, _)) = self.requested.borrow_mut().as_mut()
+            && *epoch == previous
+        {
+            *epoch = next;
+        }
+    }
+
+    pub(crate) async fn finish(&self, epoch: u64, hits: &mut Vec<Hit>) -> Option<VisitSummary> {
+        let (_, path, only) = self.requested.take().filter(|r| r.0 == epoch)?;
+        let ids = self
+            .last
+            .borrow()
+            .as_ref()
+            .filter(|r| r.0 == epoch)?
+            .1
+            .clone();
+        Some(
+            match crate::run_io(move || record_visit(&path, &ids)).await {
                 Ok(changes) => {
                     let message = if changes.baseline {
                         "Tracking started for this search".into()
@@ -128,10 +147,8 @@ impl Visits {
                     only_new: false,
                     fresh: Default::default(),
                 },
-            }
-        });
-        *self.last.borrow_mut() = Some((epoch, ids));
-        note
+            },
+        )
     }
 }
 
@@ -151,6 +168,7 @@ fn list(dir: &Path) -> Result<Vec<SavedSearch>> {
     Ok(searches)
 }
 
+#[derive(Clone)]
 struct SearchPicker {
     chips: Rc<CategoryChips>,
     entry: gtk::Entry,
@@ -160,14 +178,24 @@ struct SearchPicker {
 
 impl SearchPicker {
     fn populate(&self, dir: &Path, pop: &gtk::Popover, content: &gtk::Box, error: &gtk::Label) {
-        match list(dir) {
-            Ok(searches) => {
-                for search in searches {
-                    content.append(&self.row(dir, pop, &search));
+        let dir = dir.to_path_buf();
+        let picker = self.clone();
+        let pop = pop.downgrade();
+        let content = content.clone();
+        let error = error.clone();
+        glib::spawn_future_local(async move {
+            let source = dir.clone();
+            let rows = crate::run_io(move || list(&source)).await;
+            let Some(pop) = pop.upgrade() else { return };
+            match rows {
+                Ok(searches) => {
+                    for search in searches {
+                        content.append(&picker.row(&dir, &pop, &search));
+                    }
                 }
+                Err(e) => error.set_text(&e.to_string()),
             }
-            Err(e) => error.set_text(&e.to_string()),
-        }
+        });
     }
 
     fn row(&self, dir: &Path, pop: &gtk::Popover, search: &SavedSearch) -> gtk::Box {
@@ -206,6 +234,28 @@ impl SearchPicker {
             row.append(&button);
         }
         row
+    }
+}
+
+async fn save_and_close(
+    dir: PathBuf,
+    record: SavedSearch,
+    popup: glib::WeakRef<gtk::Popover>,
+    button: glib::WeakRef<gtk::Button>,
+    error: gtk::Label,
+) {
+    match crate::run_io(move || save(&dir, &record)).await {
+        Ok(()) => {
+            if let Some(pop) = popup.upgrade() {
+                pop.popdown();
+            }
+        }
+        Err(e) => {
+            error.set_text(&e.to_string());
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(true);
+            }
+        }
     }
 }
 
@@ -269,21 +319,21 @@ pub(crate) fn install(
         let category = category.get();
         let dir = dir.clone();
         let popup = pop.downgrade();
-        submit.connect_clicked(move |_| {
+        submit.connect_clicked(move |button| {
             let record = SavedSearch {
                 name: name.text().trim().into(),
                 query: search.clone(),
                 category,
                 seen: snapshot.clone(),
             };
-            match save(&dir, &record) {
-                Ok(()) => {
-                    if let Some(pop) = popup.upgrade() {
-                        pop.popdown();
-                    }
-                }
-                Err(e) => error.set_text(&e.to_string()),
-            }
+            button.set_sensitive(false);
+            glib::spawn_future_local(save_and_close(
+                dir.clone(),
+                record,
+                popup.clone(),
+                button.downgrade(),
+                error.clone(),
+            ));
         });
         pop.set_child(Some(&content));
         pop.popup();
@@ -298,6 +348,42 @@ pub(crate) fn install(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retried_saved_search_keeps_new_only_and_complete_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = SavedSearch {
+            name: "sample".into(),
+            query: "example".into(),
+            category: None,
+            seen: Some(BTreeSet::from(["old".into()])),
+        };
+        save(dir.path(), &record).unwrap();
+        let visits = Visits::default();
+        visits
+            .requested
+            .replace(Some((2, record_path(dir.path(), &record.name), true)));
+        visits.resume(1, 3);
+        assert!(visits.pending(2));
+        visits.resume(2, 4);
+        assert!(visits.pending(4));
+        let mut hits = ["old", "new"]
+            .map(|id| {
+                let mut hit = crate::factory::layout_retry_hit(id.into(), None);
+                hit.id.0 = id.into();
+                hit.action = Action::OpenFile { path: id.into() };
+                hit
+            })
+            .to_vec();
+        visits.remember(4, &hits);
+        let context = glib::MainContext::new();
+        let summary = context.block_on(visits.finish(4, &mut hits)).unwrap();
+        assert!(summary.only_new);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id.0, "new");
+        assert_eq!(visits.last.borrow().as_ref().unwrap().1.len(), 2);
+        assert!(!visits.pending(4));
+    }
+
     #[test]
     fn upgrades_legacy_records_and_tracks_distinct_results_across_visits() {
         let dir = tempfile::tempdir().unwrap();

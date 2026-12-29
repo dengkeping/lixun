@@ -22,6 +22,11 @@
 //! no tokio runtime here — the preview process must stay small and
 //! responsive, and tokio would conflict with the GTK main loop.
 
+// Layer shell intercepts Wayland calls made by GTK. Link its shim directly
+// on the executable so it loads before transitive libwayland-client.
+#[link(name = "gtk4-layer-shell")]
+unsafe extern "C" {}
+
 use std::cell::{Cell, RefCell};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixListener;
@@ -31,6 +36,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
+use gtk::gdk::Rectangle;
 use gtk::gio::ApplicationFlags;
 use gtk::glib;
 use gtk::prelude::*;
@@ -221,8 +227,11 @@ struct PreviewState {
     /// the window surface is realized. Cleared on ClearParent.
     wayland_importer: RefCell<Option<wayland_xdg_foreign::WaylandImporter>>,
     launcher_monitor: RefCell<Option<String>>,
-    launcher_rect: Cell<Option<(i32, i32, i32, i32)>>,
+    launcher_rect: Cell<Option<Rectangle>>,
     launcher_hidden_by_us: Cell<bool>,
+    /// Outputs entered by the current native surface. GDK can return a
+    /// default monitor before the compositor sends its first output enter.
+    preview_outputs: Rc<RefCell<Vec<gtk::gdk::Monitor>>>,
     /// True when the window was initialized as a layer-shell surface:
     /// `[gui] preview_placement = "overlay"` AND
     /// `gtk4_layer_shell::is_supported()` at skeleton build time.
@@ -554,6 +563,7 @@ fn handle_command(
                 monitor.as_deref(),
             ) {
                 tracing::error!("preview: show_or_update failed: {}", e);
+                hide_preview_window(state, app);
                 let _ = outbound_tx.send_blocking(PreviewEvent::Error {
                     epoch,
                     msg: format!("{e:#}"),
@@ -566,49 +576,8 @@ fn handle_command(
                 plugin.reveal_fragment(widget, address);
             }
         }
-        PreviewCommand::Close { epoch } => {
-            cancel_idle(state);
-            let activation_token = mint_activation_token();
-            if let Some(window) = state.window.borrow().as_ref() {
-                window.set_visible(false);
-            }
-            if state.launcher_hidden_by_us.get() {
-                let _ =
-                    outbound_tx.send_blocking(PreviewEvent::SetLauncherVisible { visible: true });
-                state.launcher_hidden_by_us.set(false);
-            }
-            let _ = outbound_tx.send_blocking(PreviewEvent::Closed {
-                epoch,
-                activation_token,
-            });
-            schedule_idle(state, app);
-        }
-        PreviewCommand::Hide { epoch } => {
-            // Same wire effect as Close: hide window, keep process
-            // warm, schedule the 60s idle timer, emit Closed so the
-            // daemon dispatches Show + ExitPreviewMode back to the
-            // launcher. The variant exists separately because the
-            // launcher's Escape path (under KeyboardMode::None) sends
-            // this rather than relying on the preview's own keyboard
-            // controller — the controller no longer fires because the
-            // preview surface does not participate in the keyboard
-            // seat. See PreviewCommand::Hide docstring in
-            // lixun-ipc::preview for the full rationale.
-            cancel_idle(state);
-            let activation_token = mint_activation_token();
-            if let Some(window) = state.window.borrow().as_ref() {
-                window.set_visible(false);
-            }
-            if state.launcher_hidden_by_us.get() {
-                let _ =
-                    outbound_tx.send_blocking(PreviewEvent::SetLauncherVisible { visible: true });
-                state.launcher_hidden_by_us.set(false);
-            }
-            let _ = outbound_tx.send_blocking(PreviewEvent::Closed {
-                epoch,
-                activation_token,
-            });
-            schedule_idle(state, app);
+        PreviewCommand::Close { epoch } | PreviewCommand::Hide { epoch } => {
+            dismiss_preview(state, app, outbound_tx, epoch);
         }
         PreviewCommand::Ping => {
             // Keepalive only. No state change, no event reply.
@@ -658,7 +627,7 @@ fn handle_command(
                 h
             );
             state.launcher_monitor.replace(Some(monitor));
-            state.launcher_rect.set(Some((x, y, w, h)));
+            state.launcher_rect.set(Some(Rectangle::new(x, y, w, h)));
             if let Some(window) = state.window.borrow().as_ref() {
                 update_launcher_visibility(state, window, outbound_tx, gui_cfg);
             } else {
@@ -803,20 +772,6 @@ fn show_or_update(
             scroll.grab_focus();
         }
         try_apply_pending_parent(state, window);
-        {
-            let state_clone = state.clone();
-            let window_clone = window.clone();
-            let outbound_clone = outbound_tx.clone();
-            let gui_cfg_clone = Rc::clone(gui_cfg);
-            glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
-                update_launcher_visibility(
-                    &state_clone,
-                    &window_clone,
-                    &outbound_clone,
-                    &gui_cfg_clone,
-                );
-            });
-        }
     }
 
     tracing::debug!(plugin = plugin_id, "preview shown");
@@ -835,9 +790,9 @@ fn show_or_update(
 ///   app-id `app.lixun.preview` (set via the `GtkApplication` id;
 ///   title "Lixun Preview"). Tradeoff: the launcher is an
 ///   overlay-layer surface and always stacks above the preview where
-///   they overlap — the launcher tucks against the left screen edge
-///   during preview mode to minimise that overlap, and the
-///   pre-existing xdg-foreign `SetParent` path keeps working here.
+///   they overlap. It stays in place and is hidden if its reported
+///   bounds intersect the estimated position of the preview. The
+///   xdg-foreign `SetParent` path also works in this mode.
 /// * `"overlay"` with runtime layer-shell support: joins the
 ///   launcher's `Layer::Overlay` (Wayland stacks that layer above
 ///   every xdg-toplevel), anchored to the RIGHT monitor edge (small
@@ -915,6 +870,46 @@ fn build_window_skeleton(
         });
     }
     state.layer_shell_active.set(layer_shell);
+
+    // Decide visibility from the first configured surface and recheck when
+    // it resizes or changes outputs, including on a warm reopen.
+    let outputs = Rc::clone(&state.preview_outputs);
+    window.connect_unrealize(move |_| outputs.borrow_mut().clear());
+    let outputs = Rc::clone(&state.preview_outputs);
+    let weak_state = Rc::downgrade(state);
+    let outbound = outbound_tx.clone();
+    let config = Rc::clone(gui_cfg);
+    window.connect_realize(move |w| {
+        let Some(surface) = w.surface() else { return };
+        let check = {
+            let weak_state = weak_state.clone();
+            let weak_window = w.downgrade();
+            let outbound = outbound.clone();
+            let config = Rc::clone(&config);
+            move || {
+                if let (Some(state), Some(window)) = (weak_state.upgrade(), weak_window.upgrade()) {
+                    update_launcher_visibility(&state, &window, &outbound, &config);
+                }
+            }
+        };
+        let check_layout = check.clone();
+        surface.connect_layout(move |_, _, _| check_layout());
+        let check_enter = check.clone();
+        let entered = Rc::clone(&outputs);
+        surface.connect_enter_monitor(move |_, monitor| {
+            let mut monitors = entered.borrow_mut();
+            if !monitors.contains(monitor) {
+                monitors.push(monitor.clone());
+            }
+            drop(monitors);
+            check_enter();
+        });
+        let remaining = Rc::clone(&outputs);
+        surface.connect_leave_monitor(move |_, monitor| {
+            remaining.borrow_mut().retain(|m| m != monitor);
+            check();
+        });
+    });
 
     // P9: observe default-size changes to detect interactive
     // resizes. Installed unconditionally; the handler bails in
@@ -1050,54 +1045,26 @@ fn launcher_fits_beside(monitor_w: i32, launcher_w: i32, preview_w: i32) -> bool
     column_w >= launcher_w.max(LAUNCHER_MIN_WIDTH) + 2 * LAUNCHER_COLUMN_GAP
 }
 
-/// Window-mode predicate: true when a launcher tucked to the LEFT
-/// edge (at [`PREVIEW_EDGE_MARGIN`], matching the GUI's window-mode
-/// slide) clears a WM-CENTRED preview of width `preview_w` — i.e. the
-/// launcher's right edge sits left of the centred preview's left
-/// edge, with [`LAUNCHER_COLUMN_GAP`] of breathing room.
-///
-/// Unlike [`launcher_fits_beside`] (right-anchored preview, overlay
-/// mode) this accounts for the preview being centred by the
-/// compositor, which a Wayland client cannot reposition. On a laptop
-/// panel a left launcher and a centred half-screen preview overlap
-/// even though their widths would fit side by side; there the
-/// launcher is soft-hidden and arrow-scrub carries navigation.
-fn launcher_clears_centered_preview(monitor_w: i32, launcher_w: i32, preview_w: i32) -> bool {
-    if monitor_w <= 0 || preview_w <= 0 {
-        return false;
-    }
-    let launcher_right = PREVIEW_EDGE_MARGIN + launcher_w.max(LAUNCHER_MIN_WIDTH);
-    let centered_preview_left = (monitor_w - preview_w) / 2;
-    launcher_right + LAUNCHER_COLUMN_GAP <= centered_preview_left
+/// Wayland exposes the toplevel's output and size, but leaves its position to
+/// the compositor. Estimate a centered preview in monitor-local logical pixels.
+fn launcher_overlaps_centered_preview(
+    launcher: &Rectangle,
+    monitor: &Rectangle,
+    preview_width: i32,
+    preview_height: i32,
+) -> bool {
+    let preview = Rectangle::new(
+        (monitor.width() - preview_width) / 2,
+        (monitor.height() - preview_height) / 2,
+        preview_width,
+        preview_height,
+    );
+    launcher.intersect(&preview).is_some()
 }
 
-/// Decide whether the launcher can stay visible while this preview
-/// is mapped, and ask the daemon to soft-hide it when it cannot.
-/// No-op while the preview window itself is hidden.
-///
-/// Overlay placement (layer-shell active): the preview hugs the
-/// RIGHT monitor edge, so the launcher survives exactly when it fits
-/// in the remaining left column ([`launcher_fits_beside`]); the
-/// launcher slides itself into that column with the same math. A
-/// launcher on a different monitor always stays visible. When the
-/// column is too narrow, `visible=false` routes through
-/// `GuiCommand::SoftHide`, which preserves the launcher's preview
-/// session; every close path (`Close`/`Hide`/close-request/
-/// Escape/Space) restores visibility via `launcher_hidden_by_us`,
-/// backstopped by the daemon's Closed → `GuiCommand::Show` dispatch.
-///
-/// Window-managed placement (default): the WM owns the preview's
-/// position, which a Wayland client cannot observe — but
-/// [`launcher_fits_beside`] depends only on WIDTHS, so one statement
-/// remains valid: when it returns false, launcher and preview cannot
-/// coexist at ANY position the WM might pick (laptop-width monitors),
-/// and the launcher is soft-hidden exactly like overlay mode —
-/// arrow-scrub keeps working via NavKey forwarding, Escape restores.
-/// When it returns true, visibility is left alone: the WM may still
-/// have centered the preview under the launcher, and that residual,
-/// position-dependent overlap is the documented tradeoff of this mode
-/// (drag the preview, or pin it with a WM rule on app-id
-/// `app.lixun.preview`).
+/// Hide the launcher on the same output only while the preview covers it.
+/// The overlay has a fixed right anchor and the launcher can share its left
+/// column. A window-managed preview leaves the launcher at its normal position.
 fn update_launcher_visibility(
     state: &Rc<PreviewState>,
     window: &gtk::ApplicationWindow,
@@ -1123,16 +1090,12 @@ fn update_launcher_visibility(
         }
     };
 
-    // Both placements run the same width-only fits check below: in
-    // window mode it fires only for the cannot-coexist-anywhere case
-    // (see docstring) — the monitor/connector resolution and the
-    // hide/restore plumbing are placement-independent.
     let launcher_monitor = state.launcher_monitor.borrow();
     let Some(launcher_mon) = launcher_monitor.as_ref() else {
         tracing::debug!("visibility: no launcher monitor yet");
         return;
     };
-    let Some((_lx, _ly, lw, _lh)) = state.launcher_rect.get() else {
+    let Some(launcher) = state.launcher_rect.get() else {
         tracing::debug!("visibility: no launcher rect yet");
         return;
     };
@@ -1145,10 +1108,16 @@ fn update_launcher_visibility(
         tracing::debug!("visibility: no preview surface");
         return;
     };
+    if !surface.is_mapped() || surface.width() <= 1 || surface.height() <= 1 {
+        return;
+    }
     let Some(monitor) = display.monitor_at_surface(&surface) else {
         tracing::debug!("visibility: no monitor for preview surface");
         return;
     };
+    if !state.preview_outputs.borrow().contains(&monitor) {
+        return;
+    }
     let Some(preview_mon) = monitor.connector().map(|c| c.to_string()) else {
         tracing::debug!("visibility: no connector for preview monitor");
         return;
@@ -1159,46 +1128,25 @@ fn update_launcher_visibility(
         return;
     }
 
-    let mon_w = monitor.geometry().width();
-    // Reason about the wider of (a) the width the launcher predicted
-    // from the shared config when it decided whether to slide and
-    // (b) the width the plugin actually rendered. Using only (b)
-    // would let a narrow FitToContent render approve a column the
-    // launcher never slid into (it predicted a wider preview and
-    // skipped the slide), leaving the centered launcher overlapping
-    // the preview; using only (a) would miss a plugin whose minimum
-    // content forced the surface wider than configured.
-    let pw = surface
-        .width()
-        .max(configured_preview_width(mon_w, gui_cfg));
-    // The fit model depends on WHERE the preview sits, which differs
-    // by placement mode:
-    //   overlay: the preview is right-anchored (we place it), so the
-    //     launcher survives whenever the two widths fit side by side.
-    //   window:  the WM centres the preview (KWin default), and the
-    //     launcher — even slid to the left edge — only clears a
-    //     centred preview when its right edge is left of the
-    //     preview's left edge. Width-sum "fits" is NOT enough here:
-    //     a left launcher + centred preview overlap unless the
-    //     monitor is wide enough for the whole preview to sit right
-    //     of the launcher.
+    let geometry = monitor.geometry();
     let fits = if state.layer_shell_active.get() {
-        launcher_fits_beside(mon_w, lw, pw)
+        // The launcher reserves the configured width when it slides. A
+        // plugin can render wider, but a narrower plugin does not move it.
+        let pw = surface
+            .width()
+            .max(configured_preview_width(geometry.width(), gui_cfg));
+        launcher_fits_beside(geometry.width(), launcher.width(), pw)
     } else {
-        launcher_clears_centered_preview(mon_w, lw, pw)
+        !launcher_overlaps_centered_preview(&launcher, &geometry, surface.width(), surface.height())
     };
     tracing::debug!(
-        "visibility: mode={} monitor_w={} launcher_w={} preview_w={} fits={} hidden_by_us={}",
-        if state.layer_shell_active.get() {
-            "overlay"
-        } else {
-            "window"
-        },
-        mon_w,
-        lw,
-        pw,
+        overlay = state.layer_shell_active.get(),
+        launcher = ?launcher,
+        preview_width = surface.width(),
+        preview_height = surface.height(),
         fits,
-        state.launcher_hidden_by_us.get()
+        hidden_by_us = state.launcher_hidden_by_us.get(),
+        "preview visibility"
     );
     if fits {
         restore_if_hidden("launcher clears the preview");
@@ -1448,10 +1396,8 @@ fn rebuild_header(
 }
 
 /// Delegate the launch to the plugin and notify the daemon. The
-/// process stays warm afterwards (no `process::exit`); the daemon
-/// learns about the close via `PreviewEvent::Closed{epoch}`, the
-/// same path used by Escape/Space. The 60s idle timer then decides
-/// whether the process actually exits.
+/// process stays warm afterwards. The daemon receives `PreviewEvent::Launched`
+/// so a successful launch can end the session without restoring the launcher.
 fn run_plugin_launch(
     plugin: &Rc<dyn PreviewPlugin>,
     hit: &Hit,
@@ -1463,11 +1409,8 @@ fn run_plugin_launch(
         Ok(()) => {
             tracing::debug!(plugin = plugin.id(), "preview launched");
             let epoch = state.current_epoch.get();
+            hide_preview_window(state, app);
             let _ = outbound_tx.send_blocking(PreviewEvent::Launched { epoch });
-            if let Some(window) = state.window.borrow().as_ref() {
-                window.set_visible(false);
-            }
-            schedule_idle(state, app);
         }
         Err(e) => {
             tracing::warn!(plugin = plugin.id(), "preview launch failed");
@@ -1619,14 +1562,25 @@ fn pick_monitor(display: &gtk::gdk::Display, requested: Option<&str>) -> Option<
     display.monitors().item(0).and_then(|m| m.downcast().ok())
 }
 
-/// Install the keyboard controller for Escape/Space/Enter.
-///
-/// Capture phase is mandatory. In bubble phase a focused `gtk::Button`
-/// — and the header's Open button takes focus by default — would
-/// consume Space as "activate me" before this controller sees it,
-/// turning Space into "open the file" instead of "close the
-/// preview". Capture phase preempts every child widget's keyboard
-/// default and preserves the close-on-Space contract.
+/// Text input keeps its native editing shortcuts. GTK entries and
+/// search entries delegate focus to an inner editable widget.
+fn text_input_has_focus(controller: &gtk::EventControllerKey) -> bool {
+    controller
+        .widget()
+        .and_then(|widget| widget.root())
+        .and_then(|root| root.focus())
+        .is_some_and(|focus| {
+            focus
+                .downcast_ref::<gtk::Editable>()
+                .is_some_and(|e| e.is_editable())
+                || focus
+                    .downcast_ref::<gtk::TextView>()
+                    .is_some_and(|v| v.is_editable())
+        })
+}
+
+/// Capture the preview commands before the header button can consume
+/// Space as activation. Focused text fields handle their own keys.
 ///
 /// No `EventControllerFocus` is installed: under `KeyboardMode::
 /// OnDemand` `connect_leave` is unreliable, and the warm-process
@@ -1644,11 +1598,19 @@ fn install_close_controllers(
     let state_for_key = Rc::clone(state);
     let outbound_for_key = outbound_tx.clone();
     let outbound_for_keyclose = outbound_tx.clone();
-    key.connect_key_pressed(move |_, keyval, _keycode, _state| {
+    key.connect_key_pressed(move |controller, keyval, _keycode, _state| {
+        if text_input_has_focus(controller) {
+            return glib::Propagation::Proceed;
+        }
         let sym = keyval.name().map(|g| g.to_string()).unwrap_or_default();
         match sym.as_str() {
             "Escape" | "space" => {
-                close_via_keyboard(&state_for_key, &app_for_key, &outbound_for_keyclose);
+                dismiss_preview(
+                    &state_for_key,
+                    &app_for_key,
+                    &outbound_for_keyclose,
+                    state_for_key.current_epoch.get(),
+                );
                 glib::Propagation::Stop
             }
             // Arrow keys are result-scrub, not content navigation
@@ -1656,8 +1618,6 @@ fn install_close_controllers(
             // holds the seat keyboard, relay Up/Down to the daemon
             // as NavKey so the launcher moves its selection and the
             // 50 ms selection→preview pipeline updates this window.
-            // Capture phase on purpose — no plugin widget may steal
-            // the scrub keys.
             "Up" | "KP_Up" => {
                 let _ = outbound_for_key.send_blocking(PreviewEvent::NavKey {
                     epoch: state_for_key.current_epoch.get(),
@@ -1692,10 +1652,20 @@ fn install_close_controllers(
                             &outbound_for_key,
                         );
                     } else {
-                        close_via_keyboard(&state_for_key, &app_for_key, &outbound_for_keyclose);
+                        dismiss_preview(
+                            &state_for_key,
+                            &app_for_key,
+                            &outbound_for_keyclose,
+                            state_for_key.current_epoch.get(),
+                        );
                     }
                 } else {
-                    close_via_keyboard(&state_for_key, &app_for_key, &outbound_for_keyclose);
+                    dismiss_preview(
+                        &state_for_key,
+                        &app_for_key,
+                        &outbound_for_keyclose,
+                        state_for_key.current_epoch.get(),
+                    );
                 }
                 glib::Propagation::Stop
             }
@@ -1709,28 +1679,19 @@ fn install_close_controllers(
     // dismiss it via the system close button. We must tell the daemon
     // so it exits preview mode in the launcher; otherwise the launcher
     // stays in preview_mode_active and re-opens the preview on every
-    // arrow-key navigation. We hide+idle (mirroring close_via_keyboard)
+    // arrow-key navigation. We hide+idle (mirroring keyboard dismissal)
     // and return Stop to keep the warm process alive for the next
     // ShowOrUpdate.
     let state_for_close = Rc::clone(state);
     let app_for_close = app.clone();
     let outbound_for_close = outbound_tx.clone();
     window.connect_close_request(move |_| {
-        let epoch = state_for_close.current_epoch.get();
-        if state_for_close.launcher_hidden_by_us.get() {
-            let _ = outbound_for_close
-                .send_blocking(PreviewEvent::SetLauncherVisible { visible: true });
-            state_for_close.launcher_hidden_by_us.set(false);
-        }
-        let activation_token = mint_activation_token();
-        let _ = outbound_for_close.send_blocking(PreviewEvent::Closed {
-            epoch,
-            activation_token,
-        });
-        if let Some(window) = state_for_close.window.borrow().as_ref() {
-            window.set_visible(false);
-        }
-        schedule_idle(&state_for_close, &app_for_close);
+        dismiss_preview(
+            &state_for_close,
+            &app_for_close,
+            &outbound_for_close,
+            state_for_close.current_epoch.get(),
+        );
         glib::Propagation::Stop
     });
 
@@ -1741,7 +1702,10 @@ fn install_close_controllers(
     let page_key = gtk::EventControllerKey::new();
     page_key.set_propagation_phase(gtk::PropagationPhase::Bubble);
     let state_for_page = Rc::clone(state);
-    page_key.connect_key_pressed(move |_, keyval, _keycode, _state| {
+    page_key.connect_key_pressed(move |controller, keyval, _keycode, _state| {
+        if text_input_has_focus(controller) {
+            return glib::Propagation::Proceed;
+        }
         let sym = keyval.name().map(|g| g.to_string()).unwrap_or_default();
         match sym.as_str() {
             "Page_Up" | "KP_Page_Up" => {
@@ -1843,31 +1807,35 @@ fn mint_activation_token() -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Hide window + start idle timer for Escape/Space keyboard close.
-/// Intentionally does NOT send `PreviewEvent::Closed` — the launcher
-/// treats Escape as its own preview-exit (resetting
-/// `preview_mode_active` and returning focus to the entry), and the
-/// daemon catches up via that path. Enter/KP_Enter, by contrast,
-/// goes through `run_plugin_launch` which DOES send Closed, because
-/// a launched hit is a real user decision the daemon must record.
-fn close_via_keyboard(
+/// Unmap before acknowledging dismissal. The daemon restores the launcher's
+/// layout and visibility together on Closed.
+fn dismiss_preview(
     state: &Rc<PreviewState>,
     app: &gtk::Application,
     outbound_tx: &async_channel::Sender<PreviewEvent>,
+    epoch: u64,
 ) {
-    let epoch = state.current_epoch.get();
-    if state.launcher_hidden_by_us.get() {
-        let _ = outbound_tx.send_blocking(PreviewEvent::SetLauncherVisible { visible: true });
-        state.launcher_hidden_by_us.set(false);
-    }
     let activation_token = mint_activation_token();
+    hide_preview_window(state, app);
     let _ = outbound_tx.send_blocking(PreviewEvent::Closed {
         epoch,
         activation_token,
     });
+}
+
+fn hide_preview_window(state: &Rc<PreviewState>, app: &gtk::Application) {
     if let Some(window) = state.window.borrow().as_ref() {
         window.set_visible(false);
+        // A compositor may place a reopened toplevel on a different output.
+        // Releasing its native surface makes the next map start with a fresh
+        // set of output-enter events. The GtkWindow and plugin widgets stay
+        // alive, along with their session and size. Overlay placement pins its
+        // own output and keeps the existing layer surface.
+        if !state.layer_shell_active.get() && window.is_realized() {
+            WidgetExt::unrealize(window);
+        }
     }
+    state.launcher_hidden_by_us.set(false);
     schedule_idle(state, app);
 }
 
@@ -1935,10 +1903,58 @@ fn mount_preview_widget(
 #[cfg(test)]
 mod tests {
     use super::{
-        SizingPreference, clamp_scroll_value, content_accessible_label,
-        launcher_clears_centered_preview, launcher_fits_beside, should_apply_sizing,
+        Rectangle, SizingPreference, clamp_scroll_value, content_accessible_label,
+        launcher_fits_beside, launcher_overlaps_centered_preview, should_apply_sizing,
         truncate_chars,
     };
+
+    #[test]
+    #[ignore = "requires a GTK display"]
+    fn window_leaves_search_keys_to_the_focused_entry() {
+        use gtk::{gdk, glib, prelude::*};
+
+        gtk::init().unwrap();
+        let app = gtk::Application::builder()
+            .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk::gio::Cancellable>).unwrap();
+        let window = gtk::ApplicationWindow::new(&app);
+        let entry = gtk::SearchEntry::new();
+        let document = gtk::TextView::builder().editable(false).build();
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        content.append(&entry);
+        content.append(&document);
+        window.set_child(Some(&content));
+        let (tx, rx) = async_channel::unbounded();
+        super::install_close_controllers(&window, &app, &Default::default(), &tx);
+        window.present();
+        let capture = window
+            .observe_controllers()
+            .iter::<glib::Object>()
+            .flatten()
+            .filter_map(|c| c.downcast::<gtk::EventControllerKey>().ok())
+            .find(|c| c.propagation_phase() == gtk::PropagationPhase::Capture)
+            .unwrap();
+        let press = |key: gdk::Key| {
+            capture.emit_by_name::<bool>("key-pressed", &[&key, &0u32, &gdk::ModifierType::empty()])
+        };
+        assert!(entry.grab_focus());
+        for key in [
+            gdk::Key::space,
+            gdk::Key::Return,
+            gdk::Key::Escape,
+            gdk::Key::Down,
+        ] {
+            assert!(!press(key));
+        }
+        assert!(rx.is_empty());
+        assert!(document.grab_focus());
+        assert!(press(gdk::Key::Down));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(super::PreviewEvent::NavKey { delta: 1, .. })
+        ));
+    }
 
     #[test]
     fn sizing_applies_on_first_show() {
@@ -2048,34 +2064,20 @@ mod tests {
     }
 
     #[test]
-    fn clears_centered_preview_hides_on_laptop_panel() {
-        // The reported field case: 1646 scaled panel, 654 launcher,
-        // 823 (50%) preview. Widths sum below the monitor, so
-        // fits_beside (overlay model) says "fits" — but the WM
-        // centres the preview at left edge (1646-823)/2 = 411, and
-        // the left launcher's right edge is 16+654 = 670 > 411. The
-        // centred model must return false so the launcher hides.
-        assert!(launcher_fits_beside(1646, 654, 823)); // overlay model: fits
-        assert!(!launcher_clears_centered_preview(1646, 654, 823)); // window model: overlaps
-    }
-
-    #[test]
-    fn clears_centered_preview_keeps_launcher_on_wide_monitor() {
-        // 3440 ultrawide: centred 1720 preview starts at 860; a
-        // left launcher (16 + 720) = 736, +16 gap = 752 <= 860.
-        assert!(launcher_clears_centered_preview(3440, 720, 1720));
-    }
-
-    #[test]
-    fn clears_centered_preview_floors_launcher_width() {
-        // Sub-floor launcher width still reserves the 480 minimum.
-        assert!(!launcher_clears_centered_preview(1646, 100, 823));
-    }
-
-    #[test]
-    fn clears_centered_preview_rejects_degenerate_sizes() {
-        assert!(!launcher_clears_centered_preview(0, 720, 960));
-        assert!(!launcher_clears_centered_preview(1920, 720, 0));
+    fn window_overlap_uses_reported_bounds_in_both_axes() {
+        // The selected output starts away from the desktop origin; launcher
+        // coordinates already use the output's local logical space.
+        let monitor = Rectangle::new(1920, 100, 1646, 1000);
+        let overlaps = |x, y, w, h| {
+            launcher_overlaps_centered_preview(&Rectangle::new(x, y, w, h), &monitor, 824, 600)
+        };
+        // Estimated preview bounds: x=411..1235 and y=200..800.
+        assert!(overlaps(496, 100, 654, 400));
+        assert!(overlaps(410, 199, 2, 2));
+        assert!(!overlaps(11, 250, 400, 300));
+        assert!(!overlaps(1235, 250, 400, 300));
+        assert!(!overlaps(500, 40, 600, 160));
+        assert!(!overlaps(500, 800, 600, 160));
     }
 
     #[test]

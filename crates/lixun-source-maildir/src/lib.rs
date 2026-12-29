@@ -112,7 +112,19 @@ impl MaildirSource {
         let header_message_id = header("Message-ID").unwrap_or_default();
         let message_id = strip_angle_brackets(&header_message_id);
 
-        let body_text = parsed.get_body().unwrap_or_default();
+        let body_text = message_text(&parsed).unwrap_or_default();
+        let mtime = header("Date")
+            .and_then(|date| mailparse::dateparse(&date).ok())
+            .or_else(|| {
+                let modified = msg_path.metadata().ok()?.modified().ok()?;
+                Some(
+                    modified
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_secs() as i64,
+                )
+            })
+            .unwrap_or_default();
 
         let filename_str = msg_path
             .file_name()
@@ -173,7 +185,7 @@ impl MaildirSource {
         Ok(Some(Document {
             id: DocId(doc_id),
             category: Category::Mail,
-            title: subject,
+            title: subject.clone(),
             subtitle: from.clone(),
             icon_name: Some("mail-message".into()),
             kind_label: Some("Email".into()),
@@ -183,7 +195,7 @@ impl MaildirSource {
                 Some(body_text)
             },
             path: path_str,
-            mtime: 0,
+            mtime,
             size: bytes.len() as u64,
             action,
             extract_fail: false,
@@ -195,10 +207,44 @@ impl MaildirSource {
             },
             mime: None,
             source_instance: String::new(),
-            secondary_action: None,
+            secondary_action: Some(Action::CopyText { text: subject }),
             extra,
         }))
     }
+}
+
+/// Select one representation per alternative and skip attached files.
+fn message_text(part: &mailparse::ParsedMail<'_>) -> Option<String> {
+    if part.get_content_disposition().disposition == mailparse::DispositionType::Attachment
+        || part.ctype.params.contains_key("name")
+    {
+        return None;
+    }
+    let text = match part.ctype.mimetype.as_str() {
+        "text/plain" => part.get_body().ok()?,
+        "text/html" => html2text::from_read(part.get_body().ok()?.as_bytes(), 120),
+        "multipart/alternative" => {
+            return part
+                .subparts
+                .iter()
+                .filter(|p| p.ctype.mimetype == "text/plain")
+                .chain(
+                    part.subparts
+                        .iter()
+                        .filter(|p| p.ctype.mimetype != "text/plain"),
+                )
+                .find_map(message_text);
+        }
+        "multipart/related" => return message_text(part.subparts.first()?),
+        mime if mime.starts_with("multipart/") => part
+            .subparts
+            .iter()
+            .filter_map(message_text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => return None,
+    };
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn strip_angle_brackets(s: &str) -> String {
@@ -237,7 +283,7 @@ impl IndexerSource for MaildirSource {
                 },
                 RowMenuItem {
                     label: "Copy subject".into(),
-                    verb: RowMenuVerb::Copy,
+                    verb: RowMenuVerb::Secondary,
                     visibility: Default::default(),
                 },
                 RowMenuItem {
@@ -268,39 +314,50 @@ impl IndexerSource for MaildirSource {
         sink: &dyn MutationSink,
     ) -> Result<()> {
         for event in events {
+            if let SourceEventKind::Renamed { from } = &event.kind
+                && walk::is_message_path(from)
+                && self.find_root_for(from).is_some()
+            {
+                sink.emit(Mutation::Delete {
+                    doc_id: maildir_doc_id_for(from),
+                })?;
+            }
             if !walk::is_message_path(&event.path) {
                 continue;
             }
             let Some(root) = self.find_root_for(&event.path) else {
                 continue;
             };
-            match &event.kind {
-                SourceEventKind::Created | SourceEventKind::Modified => {
-                    if let Some(mut doc) = self.parse_message(root, &event.path)? {
-                        doc.source_instance = ctx.instance_id.to_string();
-                        sink.emit(Mutation::Upsert(Box::new(doc)))?;
-                    }
-                }
-                SourceEventKind::Removed => {
-                    sink.emit(Mutation::Delete {
-                        doc_id: maildir_doc_id_for(&event.path),
-                    })?;
-                }
-                SourceEventKind::Renamed { from } => {
-                    sink.emit(Mutation::Delete {
-                        doc_id: maildir_doc_id_for(from),
-                    })?;
-                    if let Some(mut doc) = self.parse_message(root, &event.path)? {
-                        doc.source_instance = ctx.instance_id.to_string();
-                        sink.emit(Mutation::Upsert(Box::new(doc)))?;
-                    }
-                }
+            if matches!(event.kind, SourceEventKind::Removed) {
+                sink.emit(Mutation::Delete {
+                    doc_id: maildir_doc_id_for(&event.path),
+                })?;
+            } else if let Some(mut doc) = self.parse_message(root, &event.path)? {
+                doc.source_instance = ctx.instance_id.to_string();
+                sink.emit(Mutation::Upsert(Box::new(doc)))?;
             }
         }
         Ok(())
     }
 
+    fn reconcile_on_startup(&self) -> bool {
+        true
+    }
+
     fn reindex_full(&self, ctx: &SourceContext, sink: &dyn MutationSink) -> Result<()> {
+        // Check every root before replacing an instance, including on warm start.
+        let paths = self
+            .roots
+            .iter()
+            .map(|root| {
+                anyhow::ensure!(
+                    root.is_dir(),
+                    "maildir root unavailable: {}",
+                    root.display()
+                );
+                Ok((root, walk::walk_messages(root)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let instance_id = ctx.instance_id.to_string();
         sink.emit(Mutation::DeleteSourceInstance {
             instance_id: instance_id.clone(),
@@ -309,11 +366,8 @@ impl IndexerSource for MaildirSource {
         const BATCH: usize = 500;
         let mut batch: Vec<Document> = Vec::with_capacity(BATCH);
         let mut count = 0usize;
-        for root in &self.roots {
-            if !root.exists() {
-                continue;
-            }
-            for msg_path in walk::walk_messages(root) {
+        for (root, messages) in paths {
+            for msg_path in messages {
                 if let Some(mut doc) = self.parse_message(root, &msg_path)? {
                     doc.source_instance = instance_id.clone();
                     batch.push(doc);
@@ -360,6 +414,62 @@ mod tests {
     const BASIC_EML: &str = "From: alice@example.com\r\nTo: bob@example.com, carol@example.com\r\nSubject: Weekly sync\r\nMessage-ID: <week-1@example.com>\r\n\r\nSee you tomorrow.\r\n";
 
     #[test]
+    fn nested_mail_prefers_plain_text_skips_attachments_and_copies_subject() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_message(
+            &tmp.path().join("cur"),
+            "example:2,S",
+            concat!(
+                "Date: Thu, 01 Jan 1970 10:30:00 +0200\r\nSubject: A subject\r\n",
+                "Content-Type: multipart/mixed; boundary=outer\r\n\r\n",
+                "--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n",
+                "--inner\r\nContent-Type: text/html\r\n\r\n<b>duplicate</b>\r\n",
+                "--inner\r\nContent-Type: text/plain\r\n\r\nindexed words\r\n--inner--\r\n",
+                "--outer\r\nContent-Type: text/plain\r\nContent-Disposition: attachment\r\n\r\n",
+                "attachment words\r\n--outer--\r\n"
+            ),
+        );
+        let source = MaildirSource::new(vec![tmp.path().to_owned()], vec![]);
+        let doc = source.parse_message(tmp.path(), &path).unwrap().unwrap();
+        assert_eq!(doc.body.unwrap().trim(), "indexed words");
+        assert_eq!(doc.mtime, 30600);
+        assert!(
+            matches!(doc.secondary_action, Some(Action::CopyText { text }) if text == "A subject")
+        );
+        assert!(matches!(
+            source.row_menu().items[1].verb,
+            RowMenuVerb::Secondary
+        ));
+    }
+
+    #[test]
+    fn html_mail_uses_file_time_without_a_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_message(
+            &tmp.path().join("new"),
+            "example",
+            "Content-Type: text/html\r\n\r\n<p>Visible</p>",
+        );
+        let source = MaildirSource::new(vec![tmp.path().to_owned()], vec![]);
+        let doc = source.parse_message(tmp.path(), &path).unwrap().unwrap();
+        assert_eq!(doc.body.unwrap().trim(), "Visible");
+        assert!(doc.mtime > 0);
+    }
+
+    #[test]
+    fn offline_root_preserves_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = MaildirSource::new(vec![tmp.path().join("offline")], vec![]);
+        let ctx = SourceContext {
+            instance_id: "inbox",
+            state_dir: tmp.path(),
+        };
+        let sink = CaptureSink(Mutex::new(Vec::new()));
+        assert!(source.reindex_full(&ctx, &sink).is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn reindex_full_emits_delete_then_upsert() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("Mail");
@@ -397,6 +507,27 @@ mod tests {
             && matches!(&v.value, PluginValue::Text(s) if s == "INBOX")));
         assert!(doc.extra.iter().any(|v| v.field == "maildir_flags"
             && matches!(&v.value, PluginValue::Text(s) if s == "seen")));
+    }
+
+    #[test]
+    fn move_from_cur_to_tmp_removes_only_the_visible_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let source = MaildirSource::new(vec![root.to_owned()], vec![]);
+        let ctx = SourceContext {
+            instance_id: "inbox",
+            state_dir: root,
+        };
+        let sink = CaptureSink(Mutex::new(Vec::new()));
+        let from = root.join("cur/old");
+        let moved = SourceEvent {
+            path: root.join("tmp/new"),
+            kind: SourceEventKind::Renamed { from: from.clone() },
+        };
+        source.on_fs_events(&ctx, &[moved], &sink).unwrap();
+        assert!(
+            matches!(&sink.0.into_inner().unwrap()[..], [Mutation::Delete { doc_id }] if doc_id == &maildir_doc_id_for(&from))
+        );
     }
 
     #[test]

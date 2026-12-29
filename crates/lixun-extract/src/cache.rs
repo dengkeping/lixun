@@ -168,6 +168,10 @@ fn cache_put(key: &CacheKey, text: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn cached_ocr(key: &CacheKey) -> Option<String> {
+    cache_get(key).and_then(text_to_option)
+}
+
 pub fn cache_put_ocr(key: &CacheKey, text: &str) -> Result<()> {
     cache_put(key, text)
 }

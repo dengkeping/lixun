@@ -6,80 +6,49 @@ PDF pages via `tesseract`, persists the result in the on-disk extract cache,
 and upserts the body into Tantivy so the file becomes searchable by content
 instead of by filename alone.
 
-This document covers enabling OCR, the runtime model, and the known
-behavioural edges surfaced by the v1.1 smoke run on 2026-04-25.
-
 ## Enabling OCR
 
-OCR is off by default. Add the following to
-`~/.config/lixun/config.toml` (see `docs/config.example.toml` for the full
-reference):
+Install Tesseract and the required language packs. Set the following values
+in `~/.config/lixun/config.toml` and restart the user service with
+`systemctl --user restart lixund`.
 
 ```toml
 [ocr]
 enabled = true
-languages = ["eng"]       # or ["eng", "rus", "chi_sim"], …
-min_image_side_px = 256   # images smaller than this on BOTH axes are skipped
-psi_avg10_threshold = 20  # worker ticks only while /proc/pressure/cpu some avg10 < this
+languages = ["eng"]
+min_image_side_px = 200
+adaptive_throttle = true
+max_cpu_pressure_avg10 = 10.0
+
+[ocr.content_filter]
+enabled = true
+min_text_components = 30
 ```
 
-Install `tesseract` plus the language packs you need. Distro package names
-are listed in the top-level `README.md`. Without the requested language
-packs the daemon auto-disables OCR with a single warning — you do not need
-to gate the config section by hostname.
-
-Restart the daemon after editing the config:
-
-```sh
-systemctl --user restart lixund
-```
+Omit `languages` to use the detected language packs. Images smaller than
+the dimension threshold on both axes are skipped. Disable the content
+filter if short labels or sparse scans are being skipped.
 
 ## Runtime model
 
-```
-┌───────────────┐   extract returns Ok(None)   ┌───────────────┐
-│  lixun-sources│ ──────────────────────────►  │  ocr_queue.db │
-│  (fs, tbird)  │   on OCR-candidate ext       │  (SQLite WAL) │
-└───────────────┘                              └───────┬───────┘
-                                                       │ peek_next (1 at a time)
-                                                       ▼
-                                               ┌───────────────┐
-                                               │  ocr_tick     │
-                                               │  PSI-gated    │
-                                               │  worker       │
-                                               └───────┬───────┘
-                                                       │ tesseract subprocess
-                                                       │ (OMP_THREAD_LIMIT=1,
-                                                       │  nice, ioprio idle)
-                                                       ▼
-                                               ┌───────────────┐
-                                               │ extract cache │
-                                               │ + UpsertBody  │
-                                               └───────────────┘
-```
-
-Key properties:
-
-- **Persistent queue.** State lives in
-  `~/.local/state/lixun/ocr-queue.db`. Progress survives daemon restarts
-  and SIGKILL. Schema: `ocr_queue(doc_id PK, path, mtime, size, ext,
-  enqueued_at, attempts, last_error)`.
-- **Serial drain.** One tesseract subprocess at a time by default. The
-  worker only runs while CPU pressure is low (via `/proc/pressure/cpu`
-  `some avg10`) and while the main indexer is not actively draining a
-  batch.
-- **Child process discipline.** Every subprocess spawned by the extract
-  layer gets `OMP_THREAD_LIMIT=1`, `nice -n 19`, and `ioprio idle` via
-  `pre_exec`, so OCR cannot starve an interactive foreground workload.
-- **Short-circuit re-enqueue (DB-16).** Before enqueueing a file, the
-  fs source checks the live index via a `HasBody` adapter. Files that
-  already have a non-empty body skip enqueue entirely, so reindex runs
-  do not redo OCR for files already indexed through a previous OCR
-  pass.
-- **Extract cache key.** Path-keyed for fs, content-hashed for
-  Thunderbird attachments. Cache lives under
-  `~/.cache/lixun/extract/`; a periodic sweep reaps entries older than
-  30 days.
+- The filesystem source queues candidates in
+  `~/.local/state/lixun/ocr-queue.db`. The worker runs while indexing
+  is idle and checks that the file still matches the queued version.
+  A successful recognition is acknowledged after the index commit.
+- The High impact profile uses a one-second interval and up to 100
+  jobs per tick. The active profile supplies `worker_interval_secs`,
+  `jobs_per_tick`, `adaptive_throttle`, `nice_level` and
+  `io_class_idle`. An explicit value overrides its profile default
+  across live profile changes.
+- Adaptive throttling is disabled on High by default. The example
+  enables it. On Linux, the worker then skips ticks under CPU pressure
+  and applies the configured process and I/O priorities.
+- Recognized text is stored separately from empty extraction results
+  under `~/.cache/lixun/extract/`. The cache key includes the file
+  version and OCR engine settings. A size-based sweep limits cache usage.
+- The first scan with a legacy manifest checks accessible files again
+  to record subsecond modification times. Disconnected roots keep
+  their indexed documents until a later scan can inspect them.
 
 ## Monitoring
 
@@ -101,17 +70,12 @@ sqlite3 ~/.local/state/lixun/ocr-queue.db \
 journalctl --user -u lixund.service -f | grep -E 'ocr ok|ocr fail|ocr tick'
 ```
 
-A dedicated `lixun status --ocr` subcommand is tracked as a v1.2 item
-(see below).
+Use `lixun-cli status --ocr` for a queue summary.
 
-## v1.1 smoke findings (2026-04-25)
+## Historical smoke findings (2026-04-25)
 
-The following behaviours were observed during a full-home
-`lixun reindex` smoke on a ~311k-file tree with photo and icon-heavy
-subdirectories. The daemon at `6c77e6b` (tip of main) was correct —
-jobs were persisted, drained idle-gated, and completed — but three
-design edges cause disproportionate queue growth and disproportionate
-repeat work. Fixes are deferred to v1.2.
+The following notes describe an earlier build and its original proposals.
+Use the runtime model above for current behaviour.
 
 ### Finding 1 — Body clobber on reindex with empty cache HIT
 
@@ -155,8 +119,8 @@ file. `~/Documents` is a symlink to `~/Nextcloud/Documents`.
 **Evidence (from `/tmp/lixund-v1.1-smoke.log`):**
 
 ```
-ocr ok: /home/cryptobroiler/Nextcloud/Documents/lixun-ocr-smoke/ocr-smoke-42.pdf (74 chars)
-ocr ok: /home/cryptobroiler/Documents/lixun-ocr-smoke/ocr-smoke-42.pdf         (74 chars)
+ocr ok: /home/$USER/Nextcloud/Documents/lixun-ocr-smoke/ocr-smoke-42.pdf (74 chars)
+ocr ok: /home/$USER/Documents/lixun-ocr-smoke/ocr-smoke-42.pdf         (74 chars)
 ```
 
 **Root cause.** The fs source constructs `doc_id = fs:<path>` from

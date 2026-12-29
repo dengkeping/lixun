@@ -2,7 +2,7 @@
 //!
 //! The indexer hot path enqueues scan PDFs and images into the
 //! persistent [`OcrQueue`] (DB-13). This module defines the worker
-//! that drains that queue in the background, one job per tick,
+//! that drains that queue in the background, one batch per tick,
 //! only while the system is idle, and writes the OCR'd text back
 //! through a [`WriterSink`].
 //!
@@ -89,22 +89,30 @@ pub trait IdleGate: Send + Sync + 'static {
 /// with `tx.send(...).await`. A sync trait would force a nested
 /// `block_on` which panics at runtime.
 pub trait UpsertBodySink: Send + Sync + 'static {
-    fn upsert_body<'a>(
-        &'a self,
-        doc_id: &'a str,
-        body: &'a str,
+    fn wait_for_document(&self) -> impl std::future::Future<Output = Result<()>> + Send {
+        std::future::ready(Ok(()))
+    }
+
+    fn upsert_body(
+        &self,
+        doc_id: &str,
+        body: &str,
         expected_mtime: Option<i64>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>>;
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
 }
 
 impl UpsertBodySink for WriterSink {
-    fn upsert_body<'a>(
-        &'a self,
-        doc_id: &'a str,
-        body: &'a str,
+    async fn wait_for_document(&self) -> Result<()> {
+        WriterSink::wait_for_document(self).await
+    }
+
+    async fn upsert_body(
+        &self,
+        doc_id: &str,
+        body: &str,
         expected_mtime: Option<i64>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(WriterSink::upsert_body(self, doc_id, body, expected_mtime))
+    ) -> Result<()> {
+        WriterSink::upsert_body(self, doc_id, body, expected_mtime).await
     }
 }
 
@@ -188,6 +196,36 @@ where
         }
     };
 
+    let text = match recognize(queue, &row, caps, cfg, run_ocr) {
+        Ok(text) => text,
+        Err(outcome) => return outcome,
+    };
+    if !idle.is_idle() {
+        return TickOutcome::NoIdle;
+    }
+    if let Err(error) = sink.wait_for_document().await {
+        return TickOutcome::Failed {
+            doc_id: row.doc_id.clone(),
+            err: format!("waiting for index: {error:#}"),
+        };
+    }
+    store_ocr_text(queue, sink, &row, Path::new(&row.path), &text).await
+}
+
+fn recognize(
+    queue: &OcrQueue,
+    row: &lixun_extract::ocr_queue::OcrQueueRow,
+    caps: &ExtractorCapabilities,
+    cfg: &OcrWorkerCfg,
+    run_ocr: impl Fn(
+        &Path,
+        &str,
+        &[String],
+        &ExtractorCapabilities,
+        u32,
+        Option<usize>,
+    ) -> Result<Option<String>>,
+) -> Result<String, TickOutcome> {
     if cfg.content_filter_enabled {
         let path_for_filter = PathBuf::from(&row.path);
         match lixun_extract::ocr::content_filter_check(
@@ -200,13 +238,13 @@ where
                     row.doc_id
                 );
                 if let Err(e) =
-                    queue.mark_failure(&row.doc_id, "content_filter: low-complexity image")
+                    queue.mark_snapshot_failure(row, "content_filter: low-complexity image")
                 {
                     tracing::warn!("ocr tick: mark_failure after content filter failed: {e:#}");
                 }
-                return TickOutcome::PermanentSkip {
+                return Err(TickOutcome::PermanentSkip {
                     doc_id: row.doc_id.clone(),
-                };
+                });
             }
             Ok(true) => {}
             Err(e) => {
@@ -219,50 +257,34 @@ where
     }
 
     let doc_id = row.doc_id.clone();
-    let path = PathBuf::from(&row.path);
-
-    let caps_for_ocr = caps.clone();
-    let langs = cfg.langs.clone();
-    let min_side = cfg.min_image_side_px;
-    let max_pages = cfg.max_pages_per_pdf;
-    let ext = row.ext.clone();
-    let path_for_ocr = path.clone();
-
-    let ocr_result = run_ocr(
-        &path_for_ocr,
-        &ext,
-        &langs,
-        &caps_for_ocr,
-        min_side,
-        max_pages,
-    );
-
-    match ocr_result {
-        Ok(Some(text)) => {
-            if !idle.is_idle() {
-                tracing::warn!("ocr completed but idle gate flipped; keeping row {doc_id}");
-                return TickOutcome::NoIdle;
-            }
-            store_ocr_text(queue, sink, &row, &path, &text).await
-        }
+    let path = Path::new(&row.path);
+    match run_ocr(
+        path,
+        &row.ext,
+        &cfg.langs,
+        caps,
+        cfg.min_image_side_px,
+        cfg.max_pages_per_pdf,
+    ) {
+        Ok(Some(text)) => Ok(text),
         Ok(None) => {
             let msg = "ocr returned empty (e.g. below min_side_px)";
-            if let Err(e) = queue.mark_failure(&doc_id, msg) {
+            if let Err(e) = queue.mark_snapshot_failure(row, msg) {
                 tracing::warn!("ocr: mark_failure failed for {doc_id}: {e:#}");
             }
             tracing::info!("ocr skipped permanently: {}", path.display());
-            TickOutcome::PermanentSkip { doc_id }
+            Err(TickOutcome::PermanentSkip { doc_id })
         }
         Err(e) => {
             let err_str = format!("{e:#}");
-            if let Err(e2) = queue.mark_failure(&doc_id, &err_str) {
+            if let Err(e2) = queue.mark_snapshot_failure(row, &err_str) {
                 tracing::warn!("ocr: mark_failure failed for {doc_id}: {e2:#}");
             }
             tracing::warn!("ocr failed {}: {err_str}", path.display());
-            TickOutcome::Failed {
+            Err(TickOutcome::Failed {
                 doc_id,
                 err: err_str,
-            }
+            })
         }
     }
 }
@@ -285,7 +307,13 @@ async fn store_ocr_text<S: UpsertBodySink + ?Sized>(
         Ok(md) => {
             let cur_mtime = filetime_secs(&md);
             let cur_size = md.len();
-            if cur_mtime == expected_mtime && cur_size == expected_size {
+            let nanos_match = row.mtime_nanos.is_none_or(|expected| {
+                md.modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .is_some_and(|time| time.subsec_nanos() == expected)
+            });
+            if cur_mtime == expected_mtime && cur_size == expected_size && nanos_match {
                 // The enqueue-time mtime travels with the
                 // mutation so the writer can also reject the
                 // write-back if the *indexed* doc has moved on
@@ -293,12 +321,15 @@ async fn store_ocr_text<S: UpsertBodySink + ?Sized>(
                 // this job was in flight).
                 if let Err(e) = sink.upsert_body(&doc_id, text, Some(expected_mtime)).await {
                     tracing::warn!("ocr: upsert_body failed for {doc_id}: {e:#}");
+                    if let Err(error) = queue.mark_snapshot_failure(row, &format!("{e:#}")) {
+                        tracing::warn!(%error, "ocr: could not record write failure");
+                    }
                     return TickOutcome::Failed {
                         doc_id,
                         err: format!("upsert_body: {e}"),
                     };
                 }
-                if let Err(e) = queue.remove(&doc_id) {
+                if let Err(e) = queue.remove_snapshot(row) {
                     tracing::warn!("ocr: queue.remove failed for {doc_id}: {e:#}");
                 }
                 tracing::info!("ocr ok: {} ({} chars)", path.display(), text.len());
@@ -308,7 +339,7 @@ async fn store_ocr_text<S: UpsertBodySink + ?Sized>(
                     "ocr stale: {} mtime/size changed mid-OCR; dropping result",
                     path.display()
                 );
-                if let Err(e) = queue.remove(&doc_id) {
+                if let Err(e) = queue.remove_snapshot(row) {
                     tracing::warn!("ocr: queue.remove failed for {doc_id}: {e:#}");
                 }
                 TickOutcome::StaleSkipped { doc_id }
@@ -316,7 +347,7 @@ async fn store_ocr_text<S: UpsertBodySink + ?Sized>(
         }
         Err(e) => {
             tracing::warn!("ocr: file gone mid-OCR {}: {e}", path.display());
-            if let Err(e2) = queue.remove(&doc_id) {
+            if let Err(e2) = queue.remove_snapshot(row) {
                 tracing::warn!("ocr: queue.remove failed for {doc_id}: {e2:#}");
             }
             TickOutcome::StaleSkipped { doc_id }
@@ -361,7 +392,7 @@ pub struct OcrCfgUpdate {
 }
 
 /// Spawn the production OCR worker. Ticks every `cfg.interval` and
-/// calls [`tick_once`] with the real [`lixun_extract::ocr::run_ocr_job`].
+/// runs recognition serially while earlier writes wait for a shared commit.
 /// Every successful drain is reflected in [`OcrWorkerStats`] and an
 /// aggregate progress line is emitted every
 /// `PROGRESS_LOG_EVERY_N_DRAINED` drains.
@@ -403,7 +434,12 @@ pub fn spawn(
                         upd.interval
                     );
                     current_interval = upd.interval;
-                    timer = tokio::time::interval(current_interval);
+                    // The current tick already processes one batch. Starting
+                    // the replacement timer immediately would drain two.
+                    timer = tokio::time::interval_at(
+                        tokio::time::Instant::now() + current_interval,
+                        current_interval,
+                    );
                     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
                 }
                 cfg.interval = upd.interval;
@@ -420,50 +456,74 @@ pub fn spawn(
                            min_side: u32,
                            max_pages: Option<usize>|
              -> Result<Option<String>> {
-                let caps_clone = caps.clone();
-                let langs_vec = langs.to_vec();
-                let path_owned = path.to_path_buf();
-                let ext_owned = ext.to_string();
-                tokio::task::block_in_place(|| {
-                    if let Some((nice, ioprio_idle)) = throttle {
-                        let runner =
-                            lixun_extract::shell::SystemRunner::new(caps_clone.timeout.as_secs())
-                                .with_low_priority(nice, ioprio_idle);
-                        lixun_extract::ocr::run_ocr_job_with(
-                            &path_owned,
-                            &ext_owned,
-                            &langs_vec,
-                            min_side,
-                            max_pages,
-                            &runner,
-                        )
-                    } else {
-                        lixun_extract::ocr::run_ocr_job(
-                            &path_owned,
-                            &ext_owned,
-                            &langs_vec,
-                            &caps_clone,
-                            min_side,
-                            max_pages,
-                        )
-                    }
-                })
+                let tag = lixun_extract::ocr::engine_tag(caps, langs);
+                let key = lixun_extract::cache::key_for_path(path, &tag)?;
+                if let Some(text) = lixun_extract::cache::cached_ocr(&key) {
+                    return Ok(Some(text));
+                }
+                let result = if let Some((nice, ioprio_idle)) = throttle {
+                    let runner = lixun_extract::shell::SystemRunner::new(caps.timeout.as_secs())
+                        .with_low_priority(nice, ioprio_idle);
+                    lixun_extract::ocr::run_ocr_job_with(
+                        path, ext, langs, min_side, max_pages, &runner,
+                    )
+                } else {
+                    lixun_extract::ocr::run_ocr_job(path, ext, langs, caps, min_side, max_pages)
+                }?;
+                if let Some(text) = &result
+                    && lixun_extract::cache::key_for_path(path, &tag)? == key
+                    && let Err(error) = lixun_extract::cache::cache_put_ocr(&key, text)
+                {
+                    tracing::warn!(%error, "could not cache OCR result");
+                }
+                Ok(result)
             };
 
-            let mut last_outcome: Option<TickOutcome> = None;
-            for _ in 0..batch_size {
-                let outcome = tick_once(
-                    queue.as_ref(),
-                    idle.as_ref(),
-                    sink.as_ref(),
-                    caps.as_ref(),
-                    &cfg,
-                    run_ocr,
-                )
-                .await;
-
-                let drained = matches!(outcome, TickOutcome::Drained { .. });
-                if drained {
+            if !idle.is_idle() {
+                continue;
+            }
+            // Snapshot the queue once. Waiting for a writer receipt after
+            // every single image otherwise costs a full commit interval per job.
+            let rows = match queue.peek_batch(cfg.max_attempts, batch_size) {
+                Ok(rows) if rows.is_empty() => continue,
+                Ok(rows) => rows,
+                Err(e) => {
+                    tracing::warn!("ocr queue read failed: {e:#}");
+                    continue;
+                }
+            };
+            if let Err(error) = sink.wait_for_document().await {
+                tracing::warn!(%error, "ocr: could not wait for indexed documents");
+                continue;
+            }
+            let mut writes = tokio::task::JoinSet::new();
+            for row in rows {
+                if !idle.is_idle() {
+                    break;
+                }
+                let Ok(text) =
+                    tokio::task::block_in_place(|| recognize(&queue, &row, &caps, &cfg, run_ocr))
+                else {
+                    continue;
+                };
+                if !idle.is_idle() {
+                    break;
+                }
+                let queue = queue.clone();
+                let sink = sink.clone();
+                writes.spawn(async move {
+                    store_ocr_text(&queue, sink.as_ref(), &row, Path::new(&row.path), &text).await
+                });
+            }
+            while let Some(result) = writes.join_next().await {
+                let outcome = match result {
+                    Ok(outcome) => outcome,
+                    Err(error) => {
+                        tracing::warn!(%error, "ocr: write task failed, retaining queue snapshot");
+                        continue;
+                    }
+                };
+                if matches!(outcome, TickOutcome::Drained { .. }) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
@@ -483,14 +543,7 @@ pub fn spawn(
                         }
                     }
                 }
-
-                last_outcome = Some(outcome);
-                if !drained {
-                    break;
-                }
             }
-
-            tracing::trace!(?last_outcome, "ocr worker: tick complete");
         }
     })
 }
@@ -526,18 +579,17 @@ mod tests {
     }
 
     impl UpsertBodySink for CapturingSink {
-        fn upsert_body<'a>(
-            &'a self,
-            doc_id: &'a str,
-            body: &'a str,
+        async fn upsert_body(
+            &self,
+            doc_id: &str,
+            body: &str,
             _expected_mtime: Option<i64>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
-            let doc_id = doc_id.to_string();
-            let body = body.to_string();
-            Box::pin(async move {
-                self.calls.lock().unwrap().push((doc_id, body));
-                Ok(())
-            })
+        ) -> Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((doc_id.to_owned(), body.to_owned()));
+            Ok(())
         }
     }
 
@@ -571,6 +623,7 @@ mod tests {
             doc_id: doc_id.to_string(),
             path: path.to_string_lossy().to_string(),
             mtime: md.mtime(),
+            mtime_nanos: Some(md.mtime_nsec() as u32),
             size: md.len(),
             ext: "png".into(),
             enqueued_at: 0,
@@ -754,6 +807,44 @@ mod tests {
         );
         assert!(sink.calls().is_empty());
         assert_eq!(queue.len().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn replacement_during_ocr_survives_the_old_job() {
+        let queue = mem_queue();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scan.png");
+        let replace = |bytes: &[u8], nanos| {
+            std::fs::write(&path, bytes).unwrap();
+            let time = std::time::UNIX_EPOCH + Duration::new(1_700_000_000, nanos);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+            enqueue_for_existing_file(&queue, "fs:/scan", &path);
+        };
+        replace(b"first", 10_000);
+        let sink = CapturingSink::new();
+        let outcome = tick_once(
+            &queue,
+            &FixedIdle(true),
+            &sink,
+            &test_caps(),
+            &test_cfg(),
+            |_, _, _, _, _, _| {
+                replace(b"other", 20_000);
+                Ok(Some("text of first image".into()))
+            },
+        )
+        .await;
+        assert!(matches!(outcome, TickOutcome::StaleSkipped { .. }));
+        assert!(sink.calls().is_empty());
+        assert_eq!(
+            queue.peek_next(3).unwrap().unwrap().mtime_nanos,
+            Some(20_000)
+        );
     }
 
     // -- F4: batch-drain semantics --------------------------------------

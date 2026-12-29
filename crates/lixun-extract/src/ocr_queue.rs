@@ -57,6 +57,8 @@ pub struct OcrQueueRow {
     pub doc_id: String,
     pub path: String,
     pub mtime: i64,
+    /// Older queue files have seconds only until the next enqueue.
+    pub mtime_nanos: Option<u32>,
     pub size: u64,
     pub ext: String,
     pub enqueued_at: i64,
@@ -76,10 +78,19 @@ impl OcrQueueRow {
         size: u64,
         ext: impl Into<String>,
     ) -> Self {
+        let path = path.into();
+        let mtime_nanos = std::fs::metadata(&path)
+            .ok()
+            .filter(|md| md.len() == size)
+            .and_then(|md| md.modified().ok())
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .filter(|time| time.as_secs() as i64 == mtime)
+            .map(|time| time.subsec_nanos());
         Self {
             doc_id: doc_id.into(),
-            path: path.into(),
+            path,
             mtime,
+            mtime_nanos,
             size,
             ext: ext.into(),
             enqueued_at: now_secs(),
@@ -130,18 +141,21 @@ impl OcrQueue {
         })
     }
 
-    /// Idempotent enqueue. `INSERT OR IGNORE` — if the `doc_id` is
-    /// already queued, the existing row is preserved (attempts,
-    /// last_error, enqueued_at untouched). This is what lets the
-    /// DB-13 short-circuit logic work correctly: a repeated
-    /// enqueue from a rescan doesn't reset retry state.
+    /// Preserve retries for the same version. A replacement file receives
+    /// a fresh retry budget, even after a previous version exhausted it.
     pub fn enqueue(&self, row: OcrQueueRow) -> Result<()> {
         self.with_conn(|conn| {
             with_busy_retry(|| {
                 conn.execute(
-                    "INSERT OR IGNORE INTO ocr_queue
-                        (doc_id, path, mtime, size, ext, enqueued_at, attempts, last_error)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO ocr_queue
+                        (doc_id, path, mtime, size, ext, enqueued_at, attempts, last_error, mtime_nanos)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(doc_id) DO UPDATE SET
+                        path = excluded.path, mtime = excluded.mtime, size = excluded.size,
+                        ext = excluded.ext, enqueued_at = excluded.enqueued_at,
+                        attempts = 0, last_error = NULL, mtime_nanos = excluded.mtime_nanos
+                     WHERE ocr_queue.mtime != excluded.mtime OR ocr_queue.size != excluded.size
+                        OR ocr_queue.mtime_nanos IS NOT excluded.mtime_nanos",
                     params![
                         row.doc_id,
                         row.path,
@@ -151,6 +165,7 @@ impl OcrQueue {
                         row.enqueued_at,
                         row.attempts as i64,
                         row.last_error,
+                        row.mtime_nanos,
                     ],
                 )?;
                 Ok(())
@@ -170,10 +185,15 @@ impl OcrQueue {
     ///
     /// Returns `Ok(None)` if nothing is pending.
     pub fn peek_next(&self, max_attempts: u32) -> Result<Option<OcrQueueRow>> {
+        Ok(self.peek_batch(max_attempts, 1)?.pop())
+    }
+
+    /// Read distinct snapshots without removing them before a durable commit.
+    pub fn peek_batch(&self, max_attempts: u32, limit: usize) -> Result<Vec<OcrQueueRow>> {
         self.with_conn(|conn| {
             with_busy_retry(|| {
                 let mut stmt = conn.prepare(
-                    "SELECT doc_id, path, mtime, size, ext, enqueued_at, attempts, last_error
+                    "SELECT doc_id, path, mtime, size, ext, enqueued_at, attempts, last_error, mtime_nanos
                      FROM ocr_queue
                      WHERE attempts < ?1
                      ORDER BY attempts ASC,
@@ -184,21 +204,46 @@ impl OcrQueue {
                                    THEN enqueued_at
                                    ELSE -mtime
                               END ASC
-                     LIMIT 1",
+                     LIMIT ?2",
                 )?;
-                let mut rows = stmt.query(params![max_attempts as i64])?;
-                if let Some(r) = rows.next()? {
-                    Ok(Some(row_from_sql(r)?))
-                } else {
-                    Ok(None)
-                }
+                let rows = stmt.query_map(params![max_attempts, i64::try_from(limit).unwrap_or(i64::MAX)], row_from_sql)?;
+                rows.collect()
             })
         })
         .context("ocr queue: peek_next failed")
     }
 
-    /// Delete the row with the given `doc_id`. No-op if nothing
-    /// matches. The worker calls this after a successful OCR + upsert.
+    /// Finalize only this file version. A watcher may have enqueued a
+    /// replacement while a previous OCR subprocess was still running.
+    pub fn remove_snapshot(&self, row: &OcrQueueRow) -> Result<()> {
+        self.with_conn(|conn| {
+            with_busy_retry(|| {
+                conn.execute(
+                    "DELETE FROM ocr_queue WHERE doc_id = ?1 AND mtime = ?2
+                     AND size = ?3 AND mtime_nanos IS ?4",
+                    params![row.doc_id, row.mtime, row.size as i64, row.mtime_nanos],
+                )?;
+                Ok(())
+            })
+        })
+        .context("ocr queue: snapshot removal failed")
+    }
+
+    pub fn mark_snapshot_failure(&self, row: &OcrQueueRow, err: &str) -> Result<()> {
+        self.with_conn(|conn| {
+            with_busy_retry(|| {
+                conn.execute(
+                    "UPDATE ocr_queue SET attempts = attempts + 1, last_error = ?5
+                     WHERE doc_id = ?1 AND mtime = ?2 AND size = ?3 AND mtime_nanos IS ?4",
+                    params![row.doc_id, row.mtime, row.size as i64, row.mtime_nanos, err],
+                )?;
+                Ok(())
+            })
+        })
+        .context("ocr queue: snapshot failure update failed")
+    }
+
+    /// Delete any queued version of a document.
     pub fn remove(&self, doc_id: &str) -> Result<()> {
         self.with_conn(|conn| {
             with_busy_retry(|| {
@@ -430,12 +475,21 @@ fn init_schema(conn: &Connection) -> Result<()> {
             ext         TEXT NOT NULL,
             enqueued_at INTEGER NOT NULL,
             attempts    INTEGER NOT NULL DEFAULT 0,
-            last_error  TEXT
+            last_error  TEXT,
+            mtime_nanos INTEGER
         );
         CREATE INDEX IF NOT EXISTS ocr_queue_attempts_idx
             ON ocr_queue(attempts, enqueued_at);",
     )
     .context("ocr queue: schema init failed")?;
+    let has_nanos: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('ocr_queue') WHERE name = 'mtime_nanos')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_nanos {
+        conn.execute_batch("ALTER TABLE ocr_queue ADD COLUMN mtime_nanos INTEGER")?;
+    }
     Ok(())
 }
 
@@ -446,6 +500,7 @@ fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<OcrQueueRow> {
         doc_id: r.get(0)?,
         path: r.get(1)?,
         mtime: r.get(2)?,
+        mtime_nanos: r.get(8)?,
         size: size_i.max(0) as u64,
         ext: r.get(4)?,
         enqueued_at: r.get(5)?,
@@ -554,6 +609,21 @@ mod tests {
     }
 
     #[test]
+    fn peeking_a_batch_keeps_distinct_pending_snapshots_until_commit() {
+        let queue = mem_queue();
+        for id in ["a", "b", "c"] {
+            queue.enqueue(sample_row(id)).unwrap();
+        }
+        queue.mark_failure("c", "unavailable").unwrap();
+        let rows = queue.peek_batch(1, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_ne!(rows[0].doc_id, rows[1].doc_id);
+        assert!(rows.iter().all(|row| row.doc_id != "c"));
+        assert_eq!(queue.peek_batch(1, 1).unwrap().len(), 1);
+        assert_eq!(queue.len().unwrap(), 3);
+    }
+
+    #[test]
     fn enqueue_duplicate_doc_id_is_idempotent_and_preserves_attempts() {
         let q = mem_queue();
         q.enqueue(sample_row("dup")).unwrap();
@@ -569,6 +639,41 @@ mod tests {
         let row = q.peek_next(10).unwrap().expect("row should still be there");
         assert_eq!(row.attempts, 2);
         assert_eq!(row.last_error.as_deref(), Some("boom-again"));
+    }
+
+    #[test]
+    fn stale_worker_cannot_remove_or_penalize_a_replacement() {
+        let q = mem_queue();
+        let mut previous = sample_row("scan");
+        previous.mtime_nanos = Some(15);
+        q.enqueue(previous.clone()).unwrap();
+        q.mark_snapshot_failure(&previous, "old error").unwrap();
+        let mut replacement = previous.clone();
+        replacement.mtime_nanos = Some(16);
+        q.enqueue(replacement.clone()).unwrap();
+        q.mark_snapshot_failure(&previous, "late error").unwrap();
+        q.remove_snapshot(&previous).unwrap();
+        assert_eq!(q.peek_next(1).unwrap(), Some(replacement.clone()));
+        q.remove_snapshot(&replacement).unwrap();
+        assert!(q.is_empty().unwrap());
+    }
+
+    #[test]
+    fn migrate_existing_queue_without_losing_jobs() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ocr_queue(
+            doc_id TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER,
+            ext TEXT, enqueued_at INTEGER, attempts INTEGER, last_error TEXT);
+            INSERT INTO ocr_queue VALUES ('scan','/scan.png',10,100,'png',1,1,NULL);",
+        )
+        .unwrap();
+        let q = OcrQueue::from_connection(conn).unwrap();
+        let row = q.peek_next(3).unwrap().unwrap();
+        assert_eq!(row.mtime_nanos, None);
+        assert_eq!(row.attempts, 1);
+        q.remove_snapshot(&row).unwrap();
+        assert!(q.is_empty().unwrap());
     }
 
     #[test]

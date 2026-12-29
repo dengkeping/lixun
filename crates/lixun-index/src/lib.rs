@@ -10,7 +10,7 @@ mod warmer;
 
 use anyhow::Result;
 use chrono::Utc;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use tantivy::{
@@ -218,6 +218,18 @@ pub struct LixunIndex {
 struct SearchCandidates {
     merged: Vec<(f32, DocAddress)>,
     fallback_addrs: HashSet<DocAddress>,
+}
+
+impl SearchCandidates {
+    /// Only documents added by the disjunctive pass belong to the fallback tier.
+    fn append_fallbacks(&mut self, extra: Vec<(f32, DocAddress)>, mut seen: HashSet<DocAddress>) {
+        for (score, addr) in extra {
+            if seen.insert(addr) {
+                self.fallback_addrs.insert(addr);
+                self.merged.push((score, addr));
+            }
+        }
+    }
 }
 
 impl LixunIndex {
@@ -462,6 +474,18 @@ impl LixunIndex {
         query: &Query,
         category: Option<Category>,
     ) -> Result<Vec<(Hit, ScoreBreakdown)>> {
+        self.search_visible(query, category, &BTreeSet::new())
+    }
+
+    pub fn search_visible(
+        &self,
+        query: &Query,
+        category: Option<Category>,
+        hidden: &BTreeSet<String>,
+    ) -> Result<Vec<(Hit, ScoreBreakdown)>> {
+        if query.limit == 0 {
+            return Ok(Vec::new());
+        }
         let reader = &self.reader;
         let searcher = reader.searcher();
         let s = &self.schema;
@@ -471,7 +495,7 @@ impl LixunIndex {
         let SearchCandidates {
             merged,
             fallback_addrs,
-        } = self.search_candidates(&searcher, query, category, &q_norm, &q_tokens)?;
+        } = self.search_candidates(&searcher, query, category, &q_norm, &q_tokens, hidden)?;
 
         let passage = lixun_core::fragment::PassageMatcher::new(&query.text);
         let mut results: Vec<(Hit, ScoreBreakdown)> = Vec::new();
@@ -560,26 +584,7 @@ impl LixunIndex {
                 .to_string();
             let size = doc.get_first(s.size).and_then(|value| value.as_u64());
 
-            // Coordination (Wave B T2): reward docs whose title contains
-            // every query token. Checked per hit against the analyzed
-            // title — same tokenization as the index — instead of the old
-            // whole-index DocSetCollector probe, which materialized every
-            // matching doc address per query.
-            let coord_mult = if (2..=3).contains(&q_tokens.len()) {
-                let title_tokens: HashSet<String> = tokenize_with_spotlight(&self.index, &title)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                if q_tokens.iter().all(|t| title_tokens.contains(t)) {
-                    1.0 + self.ranking.coordination_boost
-                        / (q_tokens.len() as f32).powf(self.ranking.coordination_delta)
-                } else {
-                    1.0
-                }
-            } else {
-                1.0
-            };
-
+            let coord_mult = self.title_coordination(&title, &q_tokens);
             let category_mult = self.ranking.multiplier_for(category);
             let exact_title_mult =
                 scoring::exact_title_mult(&title_norm, &q_norm, self.ranking.exact_title_boost);
@@ -646,6 +651,23 @@ impl LixunIndex {
         Ok(results)
     }
 
+    /// Reward short queries whose tokens all appear in the analyzed title.
+    fn title_coordination(&self, title: &str, q_tokens: &[String]) -> f32 {
+        if !(2..=3).contains(&q_tokens.len()) {
+            return 1.0;
+        }
+        let title_tokens: HashSet<String> = tokenize_with_spotlight(&self.index, title)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        if q_tokens.iter().all(|t| title_tokens.contains(t)) {
+            1.0 + self.ranking.coordination_boost
+                / (q_tokens.len() as f32).powf(self.ranking.coordination_delta)
+        } else {
+            1.0
+        }
+    }
+
     fn search_candidates(
         &self,
         searcher: &tantivy::Searcher,
@@ -653,9 +675,33 @@ impl LixunIndex {
         category: Option<Category>,
         q_norm: &str,
         q_tokens: &[String],
+        hidden: &BTreeSet<String>,
     ) -> Result<SearchCandidates> {
         let s = &self.schema;
         let limit = query.limit as usize;
+
+        // Resolve hidden ids once against this searcher. Every probe can
+        // then refill before hydration, even at the maximum page size.
+        let excluded = if hidden.is_empty() {
+            HashSet::new()
+        } else {
+            let terms = hidden.iter().map(|id| Term::from_field_text(s.id, id));
+            searcher.search(
+                &tantivy::query::TermSetQuery::new(terms),
+                &tantivy::collector::DocSetCollector,
+            )?
+        };
+        let top_visible =
+            |probe: &dyn tantivy::query::Query| -> tantivy::Result<Vec<(f32, DocAddress)>> {
+                let count = limit.saturating_add(excluded.len());
+                let mut hits =
+                    searcher.search(probe, &TopDocs::with_limit(count).order_by_score())?;
+                if !excluded.is_empty() {
+                    hits.retain(|(_, address)| !excluded.contains(address));
+                    hits.truncate(limit);
+                }
+                Ok(hits)
+            };
 
         let query_obj = build_search_query(
             &query.text,
@@ -684,7 +730,7 @@ impl LixunIndex {
             ]))
         };
         let query_obj = restrict_category(query_obj, category);
-        let top_docs = searcher.search(&query_obj, &TopDocs::with_limit(limit).order_by_score())?;
+        let top_docs = top_visible(&query_obj)?;
 
         // Fast-path: exact title equality (bypasses BM25 IDF collapse).
         //
@@ -707,11 +753,7 @@ impl LixunIndex {
             if !q_norm.is_empty() && !lixun_core::query_uses_operators(&query.text) {
                 let term = Term::from_field_text(s.title_exact, q_norm);
                 let tq = TermQuery::new(term, IndexRecordOption::Basic);
-                searcher
-                    .search(
-                        &restrict_category(Box::new(tq), category),
-                        &TopDocs::with_limit(limit).order_by_score(),
-                    )?
+                top_visible(&restrict_category(Box::new(tq), category))?
                     .into_iter()
                     .map(|(_, addr)| (max_top_score, addr))
                     .collect()
@@ -733,7 +775,7 @@ impl LixunIndex {
         // Keep application candidates reachable even on a crowded mixed page.
         if category.is_none() {
             let probe = restrict_category(query_obj.box_clone(), Some(Category::App));
-            add_new(searcher.search(&probe, &TopDocs::with_limit(limit).order_by_score())?);
+            add_new(top_visible(&probe)?);
         }
 
         // Preserve literal title completions before the global raw-score cutoff.
@@ -764,7 +806,7 @@ impl LixunIndex {
                     restrict_category(Box::new(prefix), Some(candidate_category)),
                     max_top_score,
                 );
-                add_new(searcher.search(&probe, &TopDocs::with_limit(limit).order_by_score())?);
+                add_new(top_visible(&probe)?);
             }
         }
 
@@ -775,8 +817,11 @@ impl LixunIndex {
         // full matches and are flagged in the breakdown so the hybrid
         // fusion layer keeps them out of RRF standing — a page of docs
         // that merely contain "of" must not crowd out semantic hits.
-        let mut fallback_addrs: HashSet<DocAddress> = HashSet::new();
-        if merged.len() < limit
+        let mut candidates = SearchCandidates {
+            merged,
+            fallback_addrs: HashSet::new(),
+        };
+        if candidates.merged.len() < limit
             && q_tokens.len() >= 2
             && !lixun_core::query_uses_operators(&query.text)
         {
@@ -789,19 +834,10 @@ impl LixunIndex {
                 false,
             );
             let or_query = restrict_category(or_query, category);
-            let extra = searcher.search(&or_query, &TopDocs::with_limit(limit).order_by_score())?;
-            for (score, addr) in extra {
-                if seen_addrs.insert(addr) {
-                    fallback_addrs.insert(addr);
-                    merged.push((score, addr));
-                }
-            }
+            candidates.append_fallbacks(top_visible(&or_query)?, seen_addrs);
         }
 
-        Ok(SearchCandidates {
-            merged,
-            fallback_addrs,
-        })
+        Ok(candidates)
     }
 
     /// Commit pending writes.
@@ -810,32 +846,74 @@ impl LixunIndex {
         Ok(())
     }
 
+    /// Resolve a source purge into document keys for downstream consumers.
+    pub fn source_doc_ids(&self, instance: &str) -> Result<HashSet<String>> {
+        let searcher = self.reader.searcher();
+        let term = Term::from_field_text(self.schema.source_instance, instance);
+        let mut ids = HashSet::new();
+        for (ord, segment) in searcher.segment_readers().iter().enumerate() {
+            let sources = segment.inverted_index(self.schema.source_instance)?;
+            let Some(mut postings) = sources.read_postings(&term, IndexRecordOption::Basic)? else {
+                continue;
+            };
+            while postings.doc() != tantivy::TERMINATED {
+                let num = postings.doc();
+                if segment.alive_bitset().is_none_or(|bits| bits.is_alive(num)) {
+                    let doc: TantivyDocument = searcher.doc(DocAddress::new(ord as u32, num))?;
+                    if let Some(id) = doc.get_first(self.schema.id).and_then(|v| v.as_str()) {
+                        ids.insert(id.to_owned());
+                    }
+                }
+                postings.advance();
+            }
+        }
+        Ok(ids)
+    }
+
     /// All `id` values in the live index. Walks the `id` field's term
     /// dictionary per segment instead of decoding every stored document —
     /// the term dict is a compact FST and postings are only touched to
     /// confirm at least one live doc per term (delete filtering).
     pub fn all_doc_ids(&self) -> Result<HashSet<String>> {
+        self.live_doc_ids(None)
+    }
+
+    /// Seek into each segment's term dictionary instead of scanning the
+    /// entire index for every removed path. The upper bound is exclusive:
+    /// '0' is the next byte after '/'. Filter out neighbours such as "a.txt"
+    /// in the interval between the exact id "a" and the prefix "a/".
+    pub fn subtree_doc_ids(&self, prefix: &str) -> Result<HashSet<String>> {
+        self.live_doc_ids(Some(prefix))
+    }
+
+    fn live_doc_ids(&self, subtree: Option<&str>) -> Result<HashSet<String>> {
         let reader = &self.reader;
         let searcher = reader.searcher();
         let mut out: HashSet<String> = HashSet::new();
         for segment_reader in searcher.segment_readers() {
             let inverted = segment_reader.inverted_index(self.schema.id)?;
-            let alive = segment_reader.alive_bitset();
-            let mut stream = inverted.terms().stream()?;
+            let mut stream = match subtree {
+                Some(prefix) => inverted
+                    .terms()
+                    .range()
+                    .ge(prefix)
+                    .lt(format!("{prefix}0"))
+                    .into_stream()?,
+                None => inverted.terms().stream()?,
+            };
             while stream.advance() {
-                let term_info = stream.value().clone();
-                let mut postings =
-                    inverted.read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
-                let mut doc = postings.doc();
-                let mut has_live = false;
-                while doc != tantivy::TERMINATED {
-                    if alive.is_none_or(|b| b.is_alive(doc)) {
-                        has_live = true;
-                        break;
-                    }
-                    doc = postings.advance();
+                if let Some(prefix) = subtree
+                    && stream.key().len() != prefix.len()
+                    && stream.key().get(prefix.len()) != Some(&b'/')
+                {
+                    continue;
                 }
-                if has_live && let Ok(id) = std::str::from_utf8(stream.key()) {
+                let term_info = stream.value().clone();
+                let postings =
+                    inverted.read_postings_from_terminfo(&term_info, IndexRecordOption::Basic)?;
+                if has_live_doc(segment_reader, postings)
+                    && let Ok(id) = std::str::from_utf8(stream.key())
+                {
                     out.insert(id.to_string());
                 }
             }
@@ -1203,6 +1281,16 @@ impl LixunIndex {
         let writer = self.index.writer_with_num_threads(num_threads, heap_size)?;
         Ok(writer)
     }
+}
+
+fn has_live_doc(segment: &tantivy::SegmentReader, mut postings: impl DocSet) -> bool {
+    while postings.doc() != tantivy::TERMINATED {
+        if !segment.is_deleted(postings.doc()) {
+            return true;
+        }
+        postings.advance();
+    }
+    false
 }
 
 /// Older indexes stored a title-cased vendor MIME subtype as the visible kind.
@@ -2076,6 +2164,31 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn hiding_matches_refills_all_candidate_probes_before_hydration() {
+        let docs: Vec<_> = (0..16)
+            .map(|n| sample_document(&format!("file-{n}"), "Starviewer", ""))
+            .collect();
+        let hidden = docs[..15].iter().map(|d| d.id.0.clone()).collect();
+        let (_dir, index) = create_index_with_docs(&docs);
+        for text in [
+            "Starviewer",
+            "starv",
+            "starviewer telescope",
+            "title:starviewer",
+        ] {
+            for category in [None, Some(Category::File)] {
+                let q = Query {
+                    text: text.into(),
+                    limit: 1,
+                };
+                let hits = index.search_visible(&q, category, &hidden).unwrap();
+                assert_eq!(hits.len(), 1, "{text}");
+                assert_eq!(hits[0].0.id.0, "file-15");
+            }
+        }
     }
 
     #[test]

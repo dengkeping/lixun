@@ -85,6 +85,18 @@ pub trait IndexerSource: Send + Sync {
 
     fn reindex_full(&self, ctx: &SourceContext, sink: &dyn MutationSink) -> Result<()>;
 
+    /// Sources already covered by the dedicated filesystem walk must not
+    /// be rebuilt a second time via the generic registry loop.
+    fn uses_filesystem_indexer(&self) -> bool {
+        false
+    }
+
+    /// Refresh an existing index after downtime when filesystem events
+    /// may have been missed and the source has no separate change journal.
+    fn reconcile_on_startup(&self) -> bool {
+        false
+    }
+
     /// Whether this source should participate in the daemon-driven full
     /// reindex after a schema wipe. Return `false` for sources whose
     /// `reindex_full` is too expensive to run unattended (e.g. multi-minute

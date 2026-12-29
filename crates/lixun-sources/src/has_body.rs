@@ -17,18 +17,22 @@
 
 use anyhow::Result;
 
-/// Source of truth for "is this doc already indexed with a body?".
-///
-/// `get_body` is an optional extension used by the upsert path to
-/// preserve a previously-recovered body when a fresh extraction run
-/// yields `Ok(None)` (e.g. reindex_full on a cache-HIT returns empty
-/// text because the extractor cache only stores what the sync
-/// extractor produced, not the OCR-deferred body). Implementations
-/// that cannot cheaply read the body should keep the default
-/// `Ok(None)`, which disables the preservation step and restores
-/// the pre-v1.2 behaviour (overwrite with empty).
+/// Synchronous lookups against the committed index. Only the versioned
+/// lookup can supply text to a new document. A path alone can refer to
+/// different content after an overwrite.
 pub trait HasBody: Send + Sync {
     fn has_body(&self, doc_id: &str) -> Result<bool>;
+
+    /// Read a previous extraction only if the indexed snapshot matches.
+    /// Implementations without metadata must conservatively return None.
+    fn get_body_if_current(
+        &self,
+        _doc_id: &str,
+        _mtime: i64,
+        _size: u64,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
 
     /// Fetch the currently-indexed body text for `doc_id`, if any.
     /// Default implementation returns `Ok(None)`; adapters that can

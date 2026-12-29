@@ -18,7 +18,7 @@ mod keymap;
 mod launcher_position;
 mod layout_retry;
 mod preview_layout;
-mod reaper;
+mod recovery;
 mod saved_searches;
 mod status;
 mod style_manager;
@@ -31,6 +31,13 @@ mod window;
 pub use factory::update_results;
 pub use window::{RenderPlan, compute_render_plan};
 
+/// Run a blocking file operation without holding up the GTK event loop.
+async fn run_io<T: Send + 'static>(task: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
+    gtk::gio::spawn_blocking(task)
+        .await
+        .map_err(|_| anyhow::anyhow!("File operation interrupted"))?
+}
+
 pub fn run() -> Result<()> {
     // RUST_LOG wins; fall back to lixun_gui=info only when env is unset/empty so
     // operators can still raise the level for diagnosis without recompiling.
@@ -41,12 +48,23 @@ pub fn run() -> Result<()> {
         )
         .init();
 
+    let repair_service = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--config-repair");
     let app = gtk::Application::builder()
-        .application_id("app.lixun.gui")
+        .application_id(if repair_service {
+            "app.lixun.ConfigRepair"
+        } else {
+            "app.lixun.gui"
+        })
         .build();
 
-    app.connect_activate(|app| {
-        if let Err(e) = window::build_window(app) {
+    app.connect_activate(move |app| {
+        if app.has_action("show-launcher") {
+            app.activate_action("show-launcher", None);
+            return;
+        }
+        if let Err(e) = recovery::start(app, repair_service) {
             tracing::error!("Failed to build window: {}", e);
         }
     });

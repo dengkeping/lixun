@@ -22,6 +22,7 @@ use lixun_core::{Action, Category, Hit, RowMenuDef, RowMenuVerb, RowMenuVisibili
 /// gtk_popover_menu_set_menu_model).
 #[derive(Default)]
 struct RowState {
+    activation: Rc<crate::window::ResultActivation>,
     doc_id: Option<String>,
     menu_key: Option<String>,
     /// MIME key the row's "Open With" submenu was last populated
@@ -31,10 +32,21 @@ struct RowState {
     openwith_mime: Option<String>,
 }
 
+impl RowState {
+    fn active_doc_id(&self) -> Option<String> {
+        if self.activation.current() {
+            self.doc_id.clone()
+        } else {
+            None
+        }
+    }
+}
+
 /// Everything `create_list_factory` needs beyond the widgets it
 /// builds itself. Bundled so the call site stays readable as the
 /// row machinery grows.
 pub(crate) struct RowFactoryCtx {
+    pub(crate) activation: Rc<crate::window::ResultActivation>,
     pub(crate) entry: gtk::Entry,
     pub(crate) status: Rc<StatusBar>,
     /// Resolved keybindings, used for the menu items' accelerator
@@ -60,10 +72,9 @@ pub(crate) struct RowFactoryCtx {
     pub(crate) relative_date_sources: std::collections::HashSet<String>,
 }
 
-use crate::actions::{copy_to_clipboard, execute_action, execute_secondary_action};
+use crate::actions::{Activation, activate_hit, copy_to_clipboard};
 use crate::icons::{category_fallback, resolve_icon};
 use crate::ipc::dispatch_click_pair;
-use crate::ipc::send_preview_request;
 use crate::status::StatusBar;
 
 pub(crate) const ICON_SIZE_NORMAL: i32 = 32;
@@ -74,7 +85,7 @@ pub(crate) fn add_css_class<W: gtk::prelude::WidgetExt>(widget: &W, class: &str)
 }
 
 thread_local! {
-    static CACHED_HITS: RefCell<Vec<Hit>> = const { RefCell::new(Vec::new()) };
+    static CACHED_HITS: RefCell<HashMap<String, Hit>> = RefCell::new(HashMap::new());
     static TOP_HIT_DOC_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     /// doc_id → row widget currently bound to it (K11). Weak refs:
     /// the pool owns the widgets; entries are pruned on unbind, so
@@ -93,10 +104,15 @@ thread_local! {
 }
 
 pub(crate) fn cache_hits(hits: Vec<Hit>) {
-    CACHED_HITS.with(|c| *c.borrow_mut() = hits);
+    CACHED_HITS.with(|c| {
+        *c.borrow_mut() = hits
+            .into_iter()
+            .map(|hit| (hit.id.0.clone(), hit))
+            .collect()
+    });
 }
 
-pub(crate) fn with_cached_hits<R>(f: impl FnOnce(&[Hit]) -> R) -> R {
+pub(crate) fn with_cached_hits<R>(f: impl FnOnce(&HashMap<String, Hit>) -> R) -> R {
     CACHED_HITS.with(|c| f(&c.borrow()))
 }
 
@@ -109,7 +125,7 @@ pub(crate) fn with_cached_hits<R>(f: impl FnOnce(&[Hit]) -> R) -> R {
 /// one `Hit::clone` per click event (a handful per second at
 /// most) instead of per-bind (hundreds during scrolling).
 pub(crate) fn cached_hit_by_id(doc_id: &str) -> Option<Hit> {
-    CACHED_HITS.with(|c| c.borrow().iter().find(|h| h.id.0 == doc_id).cloned())
+    CACHED_HITS.with(|c| c.borrow().get(doc_id).cloned())
 }
 
 pub(crate) fn clear_cached_hits() {
@@ -149,30 +165,24 @@ pub(crate) fn open_row_info(doc_id: &str) -> bool {
 }
 
 /// Doc-id namespace for rows the GUI synthesizes locally (recent
-/// searches, the web-search fallback, "Show more results"). These
+/// searches, layout suggestions, "Show more results"). These
 /// never exist in the index, so click recording skips them.
 pub(crate) fn is_synthetic_doc_id(doc_id: &str) -> bool {
     doc_id.starts_with("gui-layout:")
         || doc_id.starts_with("history:")
-        || doc_id.starts_with("gui-web:")
         || doc_id.starts_with("gui-more:")
 }
 
-/// Zero-results fallback row (C3c): a selectable, Enter-able
-/// "Search the web" hit mirroring `synthetic_history_hits`, so the
-/// fallback is keyboard-reachable instead of button-only.
-pub(crate) fn synthetic_web_search_hit(query: &str, engine_template: &str) -> Hit {
-    use lixun_core::DocId;
-    let uri = crate::status::web_search_url_for(engine_template, query);
+pub(crate) fn layout_retry_hit(text: String, category: Option<Category>) -> Hit {
     Hit {
-        id: DocId(format!("gui-web:{query}")),
-        category: Category::File,
-        title: format!("Search the web for \u{201c}{query}\u{201d}"),
-        subtitle: uri.clone(),
-        icon_name: Some("web-browser".to_string()),
-        kind_label: Some("Web Search".to_string()),
+        id: lixun_core::DocId(format!("gui-layout:{text}")),
+        category: category.unwrap_or(Category::File),
+        title: text.clone(),
+        subtitle: "Search using the other keyboard layout".into(),
+        icon_name: Some("input-keyboard-symbolic".into()),
+        kind_label: None,
+        action: Action::ReplaceQuery { q: text },
         score: 0.0,
-        action: Action::OpenUri { uri },
         extract_fail: false,
         sender: None,
         recipients: None,
@@ -229,14 +239,8 @@ pub(crate) fn is_top_hit_doc(id: &str) -> bool {
     TOP_HIT_DOC_ID.with(|c| c.borrow().as_deref() == Some(id))
 }
 
-/// Replace every row in `model` with rows derived from `hits`.
-/// Disables `selection.autoselect` for the duration of the churn so
-/// SingleSelection's interpolation formula (gtksingleselection.c
-/// line 253-296) cannot drift the cursor on the per-row
-/// items-changed emissions; callers are expected to set the
-/// desired selection index themselves after this function returns,
-/// or to pin it via `set_selected(INVALID_LIST_POSITION)` if they
-/// want a blank state.
+/// Swap the entire result page in one items-changed emission. Populate
+/// the cache first because the filter and row factory run synchronously.
 pub fn update_results(
     model: &gtk::StringList,
     selection: &gtk::SingleSelection,
@@ -246,15 +250,10 @@ pub fn update_results(
     let prev_autoselect = selection.is_autoselect();
     selection.set_autoselect(false);
 
-    let n = model.n_items();
-    for _ in 0..n {
-        model.remove(0);
-    }
     cache_hits(hits.to_vec());
     cache_top_hit_doc_id(top_hit_doc_id);
-    for hit in hits {
-        model.append(&hit.id.0);
-    }
+    let ids: Vec<_> = hits.iter().map(|hit| hit.id.0.as_str()).collect();
+    model.splice(0, model.n_items(), &ids);
 
     selection.set_autoselect(prev_autoselect);
 }
@@ -806,7 +805,10 @@ pub(crate) fn create_list_factory(ctx: RowFactoryCtx) -> gtk::SignalListItemFact
         // current Hit is resolved through `with_cached_hits` at
         // callback time, eliminating the bind-time Hit::clone
         // hotspot that previously leaked ~293 MB per session.
-        let state = Rc::new(RefCell::new(RowState::default()));
+        let state = Rc::new(RefCell::new(RowState {
+            activation: ctx.activation.clone(),
+            ..RowState::default()
+        }));
 
         // ===== SimpleActionGroup with five "row.*" actions =====
         // Built once per pool slot, inserted once. GIO holds a
@@ -840,7 +842,7 @@ pub(crate) fn create_list_factory(ctx: RowFactoryCtx) -> gtk::SignalListItemFact
         let info_vbox_for_action = info_vbox.clone();
         let info = gio::SimpleAction::new("info", None);
         info.connect_activate(move |_, _| {
-            let Some(doc_id) = info_state.borrow().doc_id.clone() else {
+            let Some(doc_id) = info_state.borrow().active_doc_id() else {
                 tracing::debug!("row.info fired on unbound row");
                 return;
             };
@@ -908,14 +910,7 @@ pub(crate) fn create_list_factory(ctx: RowFactoryCtx) -> gtk::SignalListItemFact
         });
         group.add_action(&menu_action);
 
-        install_row_activation(
-            &row,
-            &state,
-            &setup_entry,
-            &setup_status,
-            &setup_user_selected,
-        );
-
+        install_row_activation(&row, &group, &setup_user_selected);
         // ===== Drag source (permanent row controller) =====
         // For non-file rows, connect_prepare returns None, which
         // GTK4 silently aborts before any drag cursor or visual
@@ -933,7 +928,7 @@ pub(crate) fn create_list_factory(ctx: RowFactoryCtx) -> gtk::SignalListItemFact
         let drag = gtk::DragSource::new();
         drag.set_actions(gdk::DragAction::COPY);
         drag.connect_prepare(move |source, _x, _y| {
-            let doc_id = drag_state.borrow().doc_id.clone()?;
+            let doc_id = drag_state.borrow().active_doc_id()?;
             let hit = cached_hit_by_id(&doc_id)?;
             let path = hit_file_path(&hit)?;
             let file = gio::File::for_path(&path);
@@ -1177,7 +1172,7 @@ fn on_item_notify(
 
     let doc_id = str_obj.string().to_string();
     with_cached_hits(|hits| {
-        let Some(hit) = hits.iter().find(|h| h.id.0 == doc_id) else {
+        let Some(hit) = hits.get(&doc_id) else {
             return;
         };
         bind_row_labels(&row, hit, &entry.text(), date_sources);
@@ -1303,7 +1298,7 @@ fn apply_top_hit_styling(list_item: &gtk::ListItem) {
     };
     icon.set_pixel_size(icon_size);
     with_cached_hits(|hits| {
-        if let Some(hit) = hits.iter().find(|h| h.id.0 == doc_id) {
+        if let Some(hit) = hits.get(&doc_id) {
             if let Some(paintable) = resolve_icon(hit, icon_size) {
                 icon.set_paintable(Some(&paintable));
             } else {
@@ -1324,42 +1319,32 @@ fn install_row_actions(
     let open_status = setup_status.clone();
     let open = gio::SimpleAction::new("open", None);
     open.connect_activate(move |_, _| {
-        let Some(doc_id) = open_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = open_state.borrow().active_doc_id() else {
             tracing::debug!("row.open fired on unbound row");
             return;
         };
-        if is_more_results_doc_id(&doc_id) {
-            if let Some(app) = gio::Application::default() {
-                app.activate_action("show-more-results", None);
-            }
-            return;
-        }
         if let Some(hit) = cached_hit_by_id(&doc_id) {
-            dispatch_click_pair(&hit.id.0, open_entry.text().as_str());
-            if let Err(e) = execute_action(&hit) {
-                tracing::error!("Failed to launch selected action");
-                // Same visibility rule as the Enter path (keymap):
-                // a silent failure is indistinguishable from
-                // success.
-                open_status.show_error(&format!("Couldn't open “{}”: {}", hit.title, e));
-            }
+            activate_hit(&hit, Activation::Primary, &open_entry, &open_status);
         }
     });
     group.add_action(&open);
 
     let secondary_state = Rc::clone(state);
     let secondary_status = setup_status.clone();
+    let secondary_entry = setup_entry.clone();
     let secondary = gio::SimpleAction::new("secondary", None);
     secondary.connect_activate(move |_, _| {
-        let Some(doc_id) = secondary_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = secondary_state.borrow().active_doc_id() else {
             tracing::debug!("row.secondary fired on unbound row");
             return;
         };
-        if let Some(hit) = cached_hit_by_id(&doc_id)
-            && let Err(e) = execute_secondary_action(&hit)
-        {
-            tracing::error!("Secondary action failed: {}", e);
-            secondary_status.show_error(&format!("Couldn't open “{}”: {}", hit.title, e));
+        if let Some(hit) = cached_hit_by_id(&doc_id) {
+            activate_hit(
+                &hit,
+                Activation::Secondary,
+                &secondary_entry,
+                &secondary_status,
+            );
         }
     });
     group.add_action(&secondary);
@@ -1367,7 +1352,7 @@ fn install_row_actions(
     let copy_state = Rc::clone(state);
     let copy = gio::SimpleAction::new("copy", None);
     copy.connect_activate(move |_, _| {
-        let Some(doc_id) = copy_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = copy_state.borrow().active_doc_id() else {
             tracing::debug!("row.copy fired on unbound row");
             return;
         };
@@ -1386,22 +1371,15 @@ fn install_row_preview_actions(
     setup_entry: &gtk::Entry,
     setup_status: &Rc<StatusBar>,
 ) {
-    let quick_entry = setup_entry.clone();
     let quick_state = Rc::clone(state);
     let quick_row = row.clone();
     let quick = gio::SimpleAction::new("quicklook", None);
     quick.connect_activate(move |_, _| {
-        let Some(doc_id) = quick_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = quick_state.borrow().active_doc_id() else {
             tracing::debug!("row.quicklook fired on unbound row");
             return;
         };
-        if let Some(hit) = cached_hit_by_id(&doc_id) {
-            let monitor = quick_row
-                .root()
-                .and_then(|r| r.downcast::<gtk::ApplicationWindow>().ok())
-                .and_then(|w| crate::ipc::current_monitor_connector(&w));
-            send_preview_request(&hit, monitor, &quick_entry.text());
-        }
+        let _ = quick_row.activate_action("win.preview-result", Some(&doc_id.to_variant()));
     });
     group.add_action(&quick);
 
@@ -1414,7 +1392,7 @@ fn install_row_preview_actions(
     let openwith_status = setup_status.clone();
     let openwith = gio::SimpleAction::new("openwith", Some(glib::VariantTy::STRING));
     openwith.connect_activate(move |_, param| {
-        let Some(doc_id) = openwith_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = openwith_state.borrow().active_doc_id() else {
             tracing::debug!("row.openwith fired on unbound row");
             return;
         };
@@ -1450,7 +1428,7 @@ fn install_row_ranking_actions(
     let hide_model = setup_model.clone();
     let hide = gio::SimpleAction::new("hide", None);
     hide.connect_activate(move |_, _| {
-        let Some(doc_id) = hide_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = hide_state.borrow().active_doc_id() else {
             tracing::debug!("row.hide fired on unbound row");
             return;
         };
@@ -1467,7 +1445,9 @@ fn install_row_ranking_actions(
                 break;
             }
         }
-        CACHED_HITS.with(|c| c.borrow_mut().retain(|h| h.id.0 != doc_id));
+        CACHED_HITS.with(|c| {
+            c.borrow_mut().remove(&doc_id);
+        });
         hide_status.show_toast("Hidden from results \u{2014} undo with `lixun-cli hidden`");
     });
     group.add_action(&hide);
@@ -1476,7 +1456,7 @@ fn install_row_ranking_actions(
     let reset_status = setup_status.clone();
     let reset = gio::SimpleAction::new("reset-rank", None);
     reset.connect_activate(move |_, _| {
-        let Some(doc_id) = reset_state.borrow().doc_id.clone() else {
+        let Some(doc_id) = reset_state.borrow().active_doc_id() else {
             tracing::debug!("row.reset-rank fired on unbound row");
             return;
         };
@@ -1494,63 +1474,19 @@ fn install_row_ranking_actions(
 
 fn install_row_activation(
     row: &gtk::Box,
-    state: &Rc<RefCell<RowState>>,
-    setup_entry: &gtk::Entry,
-    setup_status: &Rc<StatusBar>,
-    setup_user_selected: &Rc<std::cell::Cell<bool>>,
+    group: &gio::SimpleActionGroup,
+    user_selected: &Rc<std::cell::Cell<bool>>,
 ) {
-    // ===== Double-click primary = launch + clear-and-hide =====
-    let dblclick_state = Rc::clone(state);
-    let dblclick_entry = setup_entry.clone();
-    let dblclick_status = setup_status.clone();
-    let dblclick_user_selected = Rc::clone(setup_user_selected);
-    let dblclick_gesture = gtk::GestureClick::new();
-    dblclick_gesture.set_button(gdk::BUTTON_PRIMARY);
-    dblclick_gesture.connect_pressed(move |_g, n_press, _x, _y| {
-        if n_press == 1 {
-            // K10: a plain click is explicit user selection —
-            // protect it from a late Final chunk snapping the
-            // selection back to row 0 (and swapping the preview
-            // under the user in preview mode).
-            dblclick_user_selected.set(true);
-            return;
-        }
-        if n_press != 2 {
-            return;
-        }
-        let Some(doc_id) = dblclick_state.borrow().doc_id.clone() else {
-            tracing::debug!("double-click fired on unbound row");
-            return;
-        };
-        // R7: the terminal "Show more results" row re-issues the
-        // query with a larger limit instead of launching.
-        if is_more_results_doc_id(&doc_id) {
-            if let Some(app) = gio::Application::default() {
-                app.activate_action("show-more-results", None);
-            }
-            return;
-        }
-        if let Some(hit) = cached_hit_by_id(&doc_id) {
-            dispatch_click_pair(&hit.id.0, dblclick_entry.text().as_str());
-            if let Err(e) = execute_action(&hit) {
-                tracing::error!("double-click open failed: {}", e);
-                // The launcher stays up (no clear-and-hide below),
-                // so the status bar can say what went wrong.
-                dblclick_status.show_error(&format!("Couldn't open “{}”: {}", hit.title, e));
-                return;
-            }
-            // Double-click = launch-completing action;
-            // drop the launcher session cache via the
-            // "clear-and-hide-launcher" app action. Safe
-            // now because we're no longer inside a
-            // CACHED_HITS borrow (cached_hit_by_id drops
-            // it before returning).
-            if let Some(app) = gio::Application::default() {
-                app.activate_action("clear-and-hide-launcher", None);
-            }
-        }
+    let group = group.clone();
+    let user_selected = user_selected.clone();
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.connect_pressed(move |_, count, _, _| match count {
+        1 => user_selected.set(true),
+        2 => group.activate_action("open", None),
+        _ => {}
     });
-    row.add_controller(dblclick_gesture);
+    row.add_controller(click);
 }
 
 #[cfg(test)]
@@ -1570,11 +1506,64 @@ mod tests {
     }
 
     #[test]
+    fn replacement_notifies_the_model_once() {
+        crate::test_gtk::run_gtk(|| {
+            let model = gtk::StringList::new(&["old", "older"]);
+            let selection = gtk::SingleSelection::new(Some(model.clone()));
+            let updates = Rc::new(std::cell::Cell::new(0));
+            let count = updates.clone();
+            model.connect_items_changed(move |_, _, _, _| count.set(count.get() + 1));
+            let rows = synthetic_history_hits(&["one".into(), "two".into(), "three".into()]);
+            update_results(&model, &selection, &rows, None);
+            assert_eq!(updates.get(), 1);
+            assert_eq!(model.n_items(), 3);
+            assert_eq!(model.string(2).unwrap().as_str(), rows[2].id.0);
+            clear_cached_hits();
+        });
+    }
+
+    #[test]
     fn row_state_default_is_unbound() {
         let s = RowState::default();
         assert!(s.doc_id.is_none());
         assert!(s.menu_key.is_none());
         assert!(s.openwith_mime.is_none());
+    }
+
+    #[test]
+    fn double_click_and_row_menu_apply_the_same_query_actions_as_enter() {
+        crate::test_gtk::run_gtk(|| {
+            let entry = gtk::Entry::new();
+            let status = Rc::new(StatusBar::new(String::new(), gtk::Label::new(None)));
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let group = gio::SimpleActionGroup::new();
+            let state = Rc::new(RefCell::new(RowState::default()));
+            install_row_actions(&group, &state, &entry, &status);
+            install_row_activation(&row, &group, &Rc::default());
+            let click = row
+                .observe_controllers()
+                .item(0)
+                .and_downcast::<gtk::GestureClick>()
+                .unwrap();
+
+            let history = synthetic_history_hits(&["previous".into()]).remove(0);
+            for hit in [history, layout_retry_hit("previous".into(), None)] {
+                state.borrow_mut().doc_id = Some(hit.id.0.clone());
+                cache_hits(vec![hit.clone()]);
+                entry.set_text("original");
+                group.activate_action("secondary", None);
+                assert_eq!(entry.text(), "original");
+                group.activate_action("open", None);
+                assert_eq!(entry.text(), "previous");
+                entry.set_text("original");
+                click.emit_by_name::<()>("pressed", &[&2i32, &0.0, &0.0]);
+                assert_eq!(entry.text(), "previous");
+                entry.set_text("original");
+                activate_hit(&hit, Activation::Primary, &entry, &status);
+                assert_eq!(entry.text(), "previous");
+            }
+            clear_cached_hits();
+        });
     }
 
     // The three menu_for_key tests touch GTK (gio::Menu + accel
@@ -1654,7 +1643,7 @@ mod tests {
     #[test]
     fn synthetic_doc_id_namespace() {
         assert!(is_synthetic_doc_id("history:0:foo"));
-        assert!(is_synthetic_doc_id("gui-web:foo"));
+        assert!(is_synthetic_doc_id("gui-layout:foo"));
         assert!(is_synthetic_doc_id("gui-more:120:foo"));
         assert!(is_more_results_doc_id("gui-more:120:foo"));
         assert!(!is_synthetic_doc_id("fs:/tmp/foo"));
@@ -1662,16 +1651,11 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_web_search_hit_builds_engine_url() {
-        let hit = synthetic_web_search_hit("rust gtk", "https://duckduckgo.com/?q={query}");
-        assert_eq!(hit.id.0, "gui-web:rust gtk");
-        match &hit.action {
-            Action::OpenUri { uri } => {
-                assert_eq!(uri, "https://duckduckgo.com/?q=rust+gtk");
-            }
-            other => panic!("expected OpenUri, got {other:?}"),
-        }
-        assert_eq!(hit.kind_label.as_deref(), Some("Web Search"));
+    fn layout_retry_replaces_query_in_filtered_category() {
+        let hit = layout_retry_hit("other".into(), Some(Category::Mail));
+        assert_eq!(hit.category, Category::Mail);
+        assert!(is_synthetic_doc_id(&hit.id.0));
+        assert!(matches!(hit.action, Action::ReplaceQuery { q } if q == "other"));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 use anyhow::Result;
 use lixun_indexer::index_service::SearchHandle;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -80,11 +81,22 @@ impl HybridSearchHandle {
         category: Option<lixun_core::Category>,
         cancel: CancellationToken,
     ) -> Result<mpsc::Receiver<FusionChunk>> {
+        self.search_streaming_visible(query, category, Arc::default(), cancel)
+            .await
+    }
+
+    pub async fn search_streaming_visible(
+        &self,
+        query: &lixun_core::Query,
+        category: Option<lixun_core::Category>,
+        hidden: Arc<BTreeSet<String>>,
+        cancel: CancellationToken,
+    ) -> Result<mpsc::Receiver<FusionChunk>> {
         let (tx, rx) = mpsc::channel(2);
 
         if self.ann.is_none() {
             // Lexical-only mode: single Final chunk.
-            let pairs = self.inner.search_in_category(query, category).await?;
+            let pairs = self.inner.search_visible(query, category, hidden).await?;
             let _ = tx
                 .send(FusionChunk {
                     phase: Phase::Final,
@@ -99,7 +111,10 @@ impl HybridSearchHandle {
         let query = query.clone();
         let handle = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle.stream_query(&query, category, tx, cancel).await {
+            if let Err(e) = handle
+                .stream_query(&query, category, hidden, tx, cancel)
+                .await
+            {
                 tracing::warn!(target: "lixun_fusion", error = %e, "fused_search_streaming failed");
             }
         });
@@ -109,16 +124,12 @@ impl HybridSearchHandle {
 
     /// Backward-compat wrapper: collects Final chunk from streaming API.
     pub async fn search(&self, query: &lixun_core::Query) -> Result<Vec<lixun_core::Hit>> {
-        let cancel = CancellationToken::new();
-        let mut rx = self.search_streaming(query, cancel).await?;
-        let mut final_hits = Vec::new();
-        while let Some(chunk) = rx.recv().await {
-            if chunk.phase == Phase::Final {
-                final_hits = chunk.hits.into_iter().map(|(h, _)| h).collect();
-                break;
-            }
-        }
-        Ok(final_hits)
+        Ok(self
+            .search_with_breakdown(query)
+            .await?
+            .into_iter()
+            .map(|(hit, _)| hit)
+            .collect())
     }
 
     /// Backward-compat wrapper: collects Final chunk from streaming API.
@@ -128,14 +139,12 @@ impl HybridSearchHandle {
     ) -> Result<Vec<(lixun_core::Hit, lixun_core::ScoreBreakdown)>> {
         let cancel = CancellationToken::new();
         let mut rx = self.search_streaming(query, cancel).await?;
-        let mut final_pairs = Vec::new();
         while let Some(chunk) = rx.recv().await {
             if chunk.phase == Phase::Final {
-                final_pairs = chunk.hits;
-                break;
+                return Ok(chunk.hits);
             }
         }
-        Ok(final_pairs)
+        anyhow::bail!("search stream closed before its final result")
     }
 
     pub fn document_count(&self) -> u64 {
@@ -175,6 +184,7 @@ impl HybridSearchHandle {
         &self,
         query: &lixun_core::Query,
         category: Option<lixun_core::Category>,
+        hidden: Arc<BTreeSet<String>>,
         tx: mpsc::Sender<FusionChunk>,
         cancel: CancellationToken,
     ) -> Result<()> {
@@ -183,18 +193,19 @@ impl HybridSearchHandle {
             .as_ref()
             .expect("hybrid search requires an ANN provider");
         let target_limit = query.limit.max(1) as usize;
-        let ann_k = self.candidate_limit(target_limit);
+        let ann_k = self.candidate_limit(target_limit, hidden.len());
         let specialized = tokio::select! {
             _ = cancel.cancelled() => return Ok(()),
             result = ann.ranked_page(&query.text,category,ann_k) => result,
         };
-        if let Ok(Some(page)) = specialized {
+        if let Ok(Some(mut page)) = specialized {
             let _ = tx
                 .send(FusionChunk {
                     phase: Phase::Initial,
                     hits: Vec::new(),
                 })
                 .await;
+            page.ids.retain(|id| !hidden.contains(id));
             let mut hits = self.inner.hydrate_docs(page.ids).await?;
             hits.retain(|(h, _)| category.is_none_or(|c| c == h.category));
             hits.truncate(target_limit);
@@ -220,25 +231,29 @@ impl HybridSearchHandle {
             return Ok(());
         }
 
-        self.fused_search_streaming(query, category, tx, cancel)
+        self.fused_search_streaming(query, category, hidden, tx, cancel)
             .await
     }
 
-    fn candidate_limit(&self, limit: usize) -> usize {
-        limit.saturating_mul(self.overfetch).max(limit)
+    fn candidate_limit(&self, limit: usize, hidden: usize) -> usize {
+        // ANN has no id exclusion predicate. Reuse its normal overfetch
+        // budget first and bound the extra work for large blocklists.
+        let normal = limit.saturating_mul(self.overfetch).max(limit);
+        normal.max(limit.saturating_add(hidden).min(4000))
     }
 
     async fn fused_search_streaming(
         &self,
         query: &lixun_core::Query,
         category: Option<lixun_core::Category>,
+        hidden: Arc<BTreeSet<String>>,
         tx: mpsc::Sender<FusionChunk>,
         cancel: CancellationToken,
     ) -> Result<()> {
         use std::collections::HashMap;
 
         let target_limit = query.limit.max(1) as usize;
-        let ann_k = self.candidate_limit(target_limit);
+        let ann_k = self.candidate_limit(target_limit, hidden.len());
 
         let ann = self
             .ann
@@ -246,7 +261,10 @@ impl HybridSearchHandle {
             .expect("fused_search_streaming called without ANN");
 
         // Phase 1: BM25-only, send Initial chunk immediately.
-        let lex_pairs = self.inner.search_in_category(query, category).await?;
+        let lex_pairs = self
+            .inner
+            .search_visible(query, category, hidden.clone())
+            .await?;
         let _ = tx
             .send(FusionChunk {
                 phase: Phase::Initial,
@@ -296,6 +314,8 @@ impl HybridSearchHandle {
             }
         };
 
+        text_hits.retain(|hit| !hidden.contains(&hit.doc_id));
+        image_hits.retain(|hit| !hidden.contains(&hit.doc_id));
         if let Some(category) = category
             && !(text_hits.is_empty() && image_hits.is_empty())
         {

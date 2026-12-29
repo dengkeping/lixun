@@ -11,6 +11,9 @@
 
 use lixun_core::Hit;
 
+pub mod launch;
+pub mod reaper;
+
 /// Sentinel error message returned by `PreviewPlugin::update`'s
 /// default implementation. The preview host matches on this exact
 /// string to decide between "rebuild widget" (opt-out) and "log
@@ -224,36 +227,22 @@ pub trait PreviewPlugin: Send + Sync + 'static {
     /// launch (Open button in the preview header + Enter key
     /// inside the preview window).
     ///
-    /// Default: true for every `Action` variant whose launch is a
-    /// well-defined system operation that does NOT require
-    /// launcher-internal state (i.e. everything except
-    /// `ReplaceQuery`, which is a launcher-only text-swap and has
-    /// no meaning in preview).
-    ///
+    /// The default excludes actions requiring the launcher's text field or clipboard.
     /// Plugins with in-process extraction steps (e.g. mail
     /// attachments sliced out of an mbox) may return `false` if
     /// they cannot perform that extraction without the launcher's
     /// action helpers; the preview host then hides the Open button
     /// and maps Enter to plain dismiss.
     fn can_launch(&self, hit: &Hit) -> bool {
-        !matches!(hit.action, lixun_core::Action::ReplaceQuery { .. })
+        launch::can_launch(&hit.action)
     }
 
     /// Launch this hit. Called by the preview host when the user
-    /// clicks the Open button or presses Enter. The host will
-    /// exit with its "launched" sentinel on Ok(()) so the daemon
-    /// clears the launcher session.
+    /// clicks the Open button or presses Enter. The host reports
+    /// a successful launch so the daemon clears the launcher session.
     ///
-    /// Default implementation handles the generic path-based
-    /// variants via `xdg-open` / `gio launch_default_for_uri`,
-    /// generic URI dispatch (`Action::OpenUri { uri }`) via
-    /// `xdg-open uri`, the embedded-payload primitive
-    /// (`Action::OpenEmbedded`) via temp-file extraction, and the
-    /// generic command-line variants (`Launch`, `Exec`) via
-    /// `std::process::Command`. Plugins whose domain needs
-    /// plugin-internal state the default cannot reach MUST override
-    /// this.
-    ///
+    /// Uses the shared desktop dispatcher. Plugins that require additional
+    /// state can override this method.
     /// Returning `Err` keeps the preview window open so the user
     /// can Escape cleanly; the host logs the error.
     fn launch(&self, hit: &Hit) -> anyhow::Result<()> {
@@ -267,76 +256,7 @@ pub trait PreviewPlugin: Send + Sync + 'static {
 /// (e.g. a plugin that extracts a file and then wants the generic
 /// `OpenFile` dispatch).
 pub fn default_launch(hit: &lixun_core::Hit) -> anyhow::Result<()> {
-    use gtk::prelude::FileExt;
-    use lixun_core::Action;
-    match &hit.action {
-        Action::OpenFile { path } | Action::ShowInFileManager { path } => {
-            let uri = gtk::gio::File::for_path(path).uri();
-            if uri.is_empty() {
-                anyhow::bail!("cannot form URI from path {:?}", path);
-            }
-            gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE)?;
-            Ok(())
-        }
-        Action::Launch { exec, .. } => {
-            let Some((program, args)) = exec.split_first() else {
-                anyhow::bail!("Action::Launch has empty exec");
-            };
-            std::process::Command::new(program).args(args).spawn()?;
-            Ok(())
-        }
-        Action::Exec { cmdline, .. } => {
-            let Some((program, args)) = cmdline.split_first() else {
-                anyhow::bail!("Action::Exec with empty cmdline");
-            };
-            std::process::Command::new(program).args(args).spawn()?;
-            Ok(())
-        }
-        Action::OpenUri { uri } => {
-            // xdg-utils' xdg-open rejects any argv that begins with '-' (it
-            // treats the conventional GNU end-of-options separator as an
-            // unrecognised option and bails). Pass the URI directly. Producers
-            // of Action::OpenUri are responsible for emitting URI strings
-            // whose first character is a scheme letter per RFC 3986, never a
-            // bare '-' or path that could be mistaken for an option flag.
-            std::process::Command::new("xdg-open").arg(uri).spawn()?;
-            Ok(())
-        }
-        Action::OpenEmbedded {
-            container,
-            byte_offset,
-            length,
-            mime: _,
-            encoding,
-            suggested_filename,
-        } => {
-            // Generic primitive: extract the embedded byte-range to a
-            // private temp file, then dispatch like OpenFile. No
-            // knowledge of which plugin produced the action is needed.
-            let target = lixun_core::embedded::extract_embedded_to_temp(
-                container,
-                *byte_offset,
-                *length,
-                encoding,
-                suggested_filename,
-            )?;
-            let uri = gtk::gio::File::for_path(&target).uri();
-            if uri.is_empty() {
-                anyhow::bail!("cannot form URI from path {:?}", target);
-            }
-            gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE)?;
-            Ok(())
-        }
-        Action::ReplaceQuery { .. } => {
-            anyhow::bail!("ReplaceQuery has no standalone launch semantics");
-        }
-        Action::ExecCapture { .. } => {
-            anyhow::bail!("ExecCapture has no standalone launch semantics");
-        }
-        Action::CopyText { .. } => {
-            anyhow::bail!("CopyText has no standalone launch semantics");
-        }
-    }
+    launch::launch_action(&hit.action)
 }
 
 pub struct PreviewPluginEntry {
@@ -446,6 +366,30 @@ mod tests {
                 let id: &'static str = p.id();
                 id
             })
+    }
+
+    #[test]
+    fn launch_capability_excludes_interactive_actions() {
+        let plugin = ScorePlugin {
+            id: "sample",
+            score: 1,
+        };
+        let mut hit = fake_hit();
+        assert!(plugin.can_launch(&hit));
+        for action in [
+            Action::ReplaceQuery { q: "term".into() },
+            Action::CopyText {
+                text: "value".into(),
+            },
+            Action::ExecCapture {
+                cmdline: vec!["true".into()],
+                working_dir: None,
+            },
+        ] {
+            hit.action = action;
+            assert!(!plugin.can_launch(&hit));
+            assert!(plugin.launch(&hit).is_err());
+        }
     }
 
     #[test]

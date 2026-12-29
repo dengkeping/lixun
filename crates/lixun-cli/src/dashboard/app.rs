@@ -629,6 +629,7 @@ impl App {
     /// Set search results and reset selection.
     pub fn set_search_results(&mut self, results: Vec<Hit>) {
         self.search_results = results;
+        self.results_scroll = 0;
         self.selected_result = 0;
     }
 
@@ -833,11 +834,13 @@ mod tests {
     fn test_set_search_results() {
         let mut app = App::new();
         app.selected_result = 5;
+        app.results_scroll = 5;
 
         let hits = vec![];
         app.set_search_results(hits);
 
         assert_eq!(app.selected_result, 0);
+        assert_eq!(app.results_scroll, 0);
     }
 
     #[test]

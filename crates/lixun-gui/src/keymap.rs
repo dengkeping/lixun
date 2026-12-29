@@ -7,15 +7,12 @@
 use glib::clone;
 use gtk::prelude::*;
 use lixun_config::Keybindings;
-use lixun_core::{Action, Category};
+use lixun_core::Category;
 
-use crate::actions::{
-    copy_to_clipboard, execute_action, execute_secondary_action, run_and_capture_async,
-};
+use crate::actions::{Activation, activate_hit, copy_to_clipboard};
 use crate::factory::{cached_hit_by_id, synthetic_history_hits, update_results, with_cached_hits};
 use crate::ipc::{
-    IpcClient, current_monitor_connector, dispatch_click_pair, fetch_search_history_async,
-    send_preview_request, send_preview_scroll,
+    IpcClient, current_monitor_connector, fetch_search_history_async, send_preview_scroll,
 };
 use crate::status::StatusBar;
 use crate::window::{CategoryChips, LauncherController};
@@ -94,7 +91,7 @@ fn visible_categories(filter_model: &gtk::FilterListModel) -> Vec<Category> {
                 .and_then(|o| o.downcast::<gtk::StringObject>().ok())
                 .and_then(|s| {
                     let id = s.string().to_string();
-                    with_cached_hits(|hits| hits.iter().find(|h| h.id.0 == id).map(|h| h.category))
+                    with_cached_hits(|hits| hits.get(&id).map(|h| h.category))
                 })
                 .unwrap_or(Category::File)
         })
@@ -126,53 +123,6 @@ fn selected_doc_id(
         .item(idx)
         .and_then(|o| o.downcast::<gtk::StringObject>().ok())
         .map(|s| s.string().to_string())
-}
-
-/// Primary activation for one hit, shared by Enter and the
-/// Alt+digit launch-by-index path (K12). Returns whether the
-/// launcher should clear-and-hide afterwards.
-fn activate_primary_action(
-    hit: &lixun_core::Hit,
-    entry: &gtk::Entry,
-    status_bar: &StatusBar,
-    query_at_activation: &str,
-) -> bool {
-    // R7: the terminal "Show more results" row re-issues the query
-    // with a larger limit instead of launching anything.
-    if crate::factory::is_more_results_doc_id(&hit.id.0) {
-        if let Some(app) = gtk::gio::Application::default() {
-            app.activate_action("show-more-results", None);
-        }
-        return false;
-    }
-    if let Action::ReplaceQuery { q } = &hit.action {
-        entry.set_text(q);
-        entry.set_position(-1);
-        entry.grab_focus();
-        return false;
-    }
-    // Primary CopyText: put the value on the clipboard, confirm via
-    // toast, and KEEP the launcher open so the user can keep
-    // chaining (calculator results).
-    if let Action::CopyText { text } = &hit.action {
-        if let Some(display) = gtk::gdk::Display::default() {
-            display.clipboard().set_text(text);
-        }
-        status_bar.show_toast(&format!("Copied: {}", text));
-        return false;
-    }
-    dispatch_click_pair(&hit.id.0, query_at_activation);
-    if let Err(e) = execute_action(hit) {
-        tracing::error!("Failed to launch selected action");
-        // Keep the launcher up and say what went wrong — a silent
-        // failure is indistinguishable from success.
-        status_bar.show_error(&format!(
-            "Couldn't open \u{201c}{}\u{201d}: {}",
-            hit.title, e
-        ));
-        return false;
-    }
-    true
 }
 
 /// Alt+1..9 index for launch-by-index (K12); `None` for other keys.
@@ -329,6 +279,9 @@ pub(crate) fn install_keyboard_handler(
         #[strong]
         shortcuts_overlay,
         move |_, key, _keycode, state| {
+            if accel_matches(&keybindings.close, key, state) {
+                controller.cancel_deferred();
+            }
             if gtk::prelude::RootExt::focus(&window)
                 .and_then(|widget| widget.ancestor(gtk::Popover::static_type()))
                 .is_some_and(|popup| popup.widget_name() == "saved-searches")
@@ -419,12 +372,12 @@ pub(crate) fn install_keyboard_handler(
             // the Top Hit cost Down, Up, Space; the Ctrl chord carries
             // no text so it can fire from typing position. Dispatched
             // before the printable-key short-circuit on purpose.
-            if accel_matches(&keybindings.quick_look_alt, key, state) && filter_model.n_items() > 0
+            if accel_matches(&keybindings.quick_look_alt, key, state)
+                && controller.rows_current()
+                && filter_model.n_items() > 0
             {
-                controller.set_preview_mode_active(true);
-                let monitor = current_monitor_connector(&window);
                 selected_hit_in(&selection, &filter_model, |hit| {
-                    send_preview_request(hit, monitor.clone(), &entry.text());
+                    controller.open_preview(hit)
                 });
                 // Same focus re-assert as the quick_look branch below.
                 entry.grab_focus();
@@ -472,8 +425,7 @@ pub(crate) fn install_keyboard_handler(
                 && !accel_matches(&keybindings.secondary_action, key, state)
             {
                 crate::ipc::send_preview_hide_request();
-                controller.set_preview_mode_active(false);
-                entry.grab_focus();
+                controller.exit_preview_mode(None);
                 if accel_matches(&keybindings.quick_look, key, state) {
                     return glib::signal::Propagation::Stop;
                 }
@@ -544,7 +496,7 @@ pub(crate) fn install_keyboard_handler(
                 || accel_matches(&keybindings.next_category, key, state)
             {
                 // BUG-5 regression guard: same defensive pin as Up/Down.
-                if filter_model.n_items() == 0 {
+                if !controller.rows_current() || filter_model.n_items() == 0 {
                     entry.grab_focus();
                     return glib::signal::Propagation::Stop;
                 }
@@ -583,7 +535,7 @@ pub(crate) fn install_keyboard_handler(
                 // hidden, chip row, etc.) leaving the user stuck in
                 // a widget that doesn't accept printable keys.
                 // BUG-5 regression guard.
-                if filter_model.n_items() == 0 {
+                if !controller.rows_current() || filter_model.n_items() == 0 {
                     entry.grab_focus();
                     return glib::signal::Propagation::Stop;
                 }
@@ -604,7 +556,7 @@ pub(crate) fn install_keyboard_handler(
                 glib::signal::Propagation::Stop
             } else if accel_matches(&keybindings.next_result, key, state) {
                 // BUG-5 regression guard: same defensive pin as Up.
-                if filter_model.n_items() == 0 {
+                if !controller.rows_current() || filter_model.n_items() == 0 {
                     entry.grab_focus();
                     return glib::signal::Propagation::Stop;
                 }
@@ -627,24 +579,16 @@ pub(crate) fn install_keyboard_handler(
                 // K12: Alt+1..9 activates the nth visible row through
                 // the same primary dispatch as Enter. Fixed chord, not
                 // rebindable.
-                if let Some(doc_id) = filter_model
-                    .item(n)
-                    .and_then(|o| o.downcast::<gtk::StringObject>().ok())
-                    .map(|s| s.string().to_string())
+                if controller.rows_current()
+                    && let Some(doc_id) = filter_model
+                        .item(n)
+                        .and_then(|o| o.downcast::<gtk::StringObject>().ok())
+                        .map(|s| s.string().to_string())
                     && let Some(hit) = cached_hit_by_id(&doc_id)
                 {
                     selection.set_selected(n);
                     controller.mark_user_selected();
-                    let query_at_activation = entry.text().to_string();
-                    let should_hide =
-                        activate_primary_action(&hit, &entry, &status_bar, &query_at_activation);
-                    if should_hide {
-                        if controller.preview_mode_active() {
-                            crate::ipc::send_preview_hide_request();
-                            controller.set_preview_mode_active(false);
-                        }
-                        controller.clear_and_hide();
-                    }
+                    activate_hit(&hit, Activation::Primary, &entry, &status_bar);
                 }
                 glib::signal::Propagation::Stop
             } else if accel_matches(&keybindings.actions_menu, key, state)
@@ -659,7 +603,8 @@ pub(crate) fn install_keyboard_handler(
                 // accel. The popover-open counter gates the
                 // focus-leave handler while it is up (see
                 // RowFactoryCtx::popover_open).
-                if let Some(doc_id) = selected_doc_id(&selection, &filter_model)
+                if controller.rows_current()
+                    && let Some(doc_id) = selected_doc_id(&selection, &filter_model)
                     && !crate::factory::open_row_menu(&doc_id)
                 {
                     tracing::debug!("actions menu: selected row not realized");
@@ -667,7 +612,8 @@ pub(crate) fn install_keyboard_handler(
                 glib::signal::Propagation::Stop
             } else if accel_matches(&keybindings.info, key, state) {
                 // K11: Get Info popover for the selected row.
-                if let Some(doc_id) = selected_doc_id(&selection, &filter_model)
+                if controller.rows_current()
+                    && let Some(doc_id) = selected_doc_id(&selection, &filter_model)
                     && !crate::factory::open_row_info(&doc_id)
                 {
                     tracing::debug!("info: selected row not realized");
@@ -685,13 +631,10 @@ pub(crate) fn install_keyboard_handler(
                     // the preview only (warm process stays
                     // running), second press (preview_mode_active
                     // now false) hides the launcher. Spotlight
-                    // QuickLook semantics. The IPC roundtrips
-                    // through the daemon which then dispatches
-                    // ExitPreviewMode back — but we reset the
-                    // local flag synchronously here too so the
-                    // next arrow keypress doesn't race the IPC.
+                    // Restore focus locally. This dismissal never
+                    // asks the daemon to reopen the launcher.
                     crate::ipc::send_preview_hide_request();
-                    controller.set_preview_mode_active(false);
+                    controller.exit_preview_mode(None);
                 } else {
                     controller.hide();
                 }
@@ -699,99 +642,17 @@ pub(crate) fn install_keyboard_handler(
             } else if accel_matches(&keybindings.primary_action, key, state)
                 || accel_matches(&keybindings.secondary_action, key, state)
             {
-                // Zero results: Enter falls back to the web search the
-                // status bar advertises (which was mouse-only before)
-                // instead of silently closing the launcher and wiping
-                // the session. Empty query = nothing to search, stay up.
-                if filter_model.n_items() == 0 {
-                    let q = entry.text().to_string();
-                    if !q.is_empty() {
-                        crate::status::open_web_search(status_bar.web_search_url(), &q);
-                        controller.clear_and_hide();
-                    }
-                    return glib::signal::Propagation::Stop;
-                }
-                let mut should_hide = true;
-                let query_at_click = entry.text().to_string();
-                let is_secondary = accel_matches(&keybindings.secondary_action, key, state);
-                selected_hit_in(&selection, &filter_model, |hit| {
-                    if !is_secondary {
-                        // Primary leg shared with Alt+digit (K12):
-                        // "Show more", ReplaceQuery, CopyText and the
-                        // generic launch all live in the helper.
-                        should_hide =
-                            activate_primary_action(hit, &entry, &status_bar, &query_at_click);
-                        return;
-                    }
-                    // Secondary ReplaceQuery chains the hit's value back
-                    // into the entry (e.g. Shift+Enter on a calculator
-                    // result continues the computation) — mid-session,
-                    // never a launch.
-                    if let Some(sec) = &hit.secondary_action
-                        && let Action::ReplaceQuery { q } = sec.as_ref()
-                    {
-                        entry.set_text(q);
-                        entry.set_position(-1);
-                        entry.grab_focus();
-                        should_hide = false;
-                        return;
-                    }
-                    if let Action::ReplaceQuery { q } = &hit.action {
-                        entry.set_text(q);
-                        entry.set_position(-1);
-                        entry.grab_focus();
-                        should_hide = false;
-                        return;
-                    }
-                    // Shift+Enter on a hit whose secondary action is
-                    // ExecCapture: run the command headless, capture
-                    // stdout, and replace the query text. Used by
-                    // shell plugin to pipe command output into the
-                    // launcher instead of opening a terminal. The
-                    // capture waits on a worker thread; the query
-                    // replacement callback runs back on the main
-                    // thread once output (or a timeout) arrives.
-                    if let Some(sec) = &hit.secondary_action
-                        && let Action::ExecCapture {
-                            cmdline,
-                            working_dir,
-                        } = sec.as_ref()
-                    {
-                        let entry = entry.clone();
-                        run_and_capture_async(cmdline, working_dir.as_deref(), move |output| {
-                            if let Some(output) = output {
-                                entry.set_text(output.trim_end());
-                                entry.set_position(-1);
-                                entry.grab_focus();
-                            }
-                        });
-                        should_hide = false;
-                        return;
-                    }
-                    dispatch_click_pair(&hit.id.0, &query_at_click);
-                    if let Err(e) = execute_secondary_action(hit) {
-                        tracing::error!("Failed to launch selected action");
-                        // Keep the launcher up and say what went wrong.
-                        // Hiding on a failed launch makes the failure
-                        // indistinguishable from success — the user sees
-                        // the window vanish and no application appear,
-                        // with nothing to act on. The double-click path
-                        // already declines to hide (factory.rs); mirror
-                        // it here.
-                        status_bar.show_error(&format!("Couldn't open “{}”: {}", hit.title, e));
-                        should_hide = false;
-                    }
-                });
-                // Launch-completing action: drop the session cache
-                // so the next show is a fresh launcher.
-                // ReplaceQuery keeps the launcher visible and is
-                // mid-session, so it must NOT clear.
-                if should_hide {
-                    if controller.preview_mode_active() {
-                        crate::ipc::send_preview_hide_request();
-                        controller.set_preview_mode_active(false);
-                    }
-                    controller.clear_and_hide();
+                let which = if accel_matches(&keybindings.secondary_action, key, state) {
+                    Activation::Secondary
+                } else {
+                    Activation::Primary
+                };
+                if controller.rows_current() {
+                    selected_hit_in(&selection, &filter_model, |hit| {
+                        activate_hit(hit, which, &entry, &status_bar);
+                    });
+                } else if which == Activation::Primary {
+                    controller.defer_primary();
                 }
                 glib::signal::Propagation::Stop
             } else if accel_matches(&keybindings.copy, key, state) {
@@ -810,6 +671,9 @@ pub(crate) fn install_keyboard_handler(
                 // next Escape/focus-loss, which will hit hide()
                 // and persist the session again. That's the
                 // current UX and this commit does not change it.
+                if !controller.rows_current() {
+                    return glib::signal::Propagation::Stop;
+                }
                 selected_hit_in(&selection, &filter_model, |hit| {
                     let copied = copy_to_clipboard(hit);
                     // Make the invisible action visible.
@@ -817,14 +681,13 @@ pub(crate) fn install_keyboard_handler(
                 });
                 glib::signal::Propagation::Stop
             } else if accel_matches(&keybindings.quick_look, key, state)
+                && controller.rows_current()
                 && !entry_has_focus(&entry, &window)
             {
                 // Only trigger when focus is NOT in entry (i.e. list is focused)
                 // so space can still be typed into the search field.
-                controller.set_preview_mode_active(true);
-                let monitor = current_monitor_connector(&window);
                 selected_hit_in(&selection, &filter_model, |hit| {
-                    send_preview_request(hit, monitor.clone(), &entry.text());
+                    controller.open_preview(hit)
                 });
                 // Re-assert keyboard focus on the search entry.
                 // The preview window presents itself on a layer-
@@ -845,10 +708,7 @@ pub(crate) fn install_keyboard_handler(
                 // (US: `Shift+0` → `parenright`), so such accels will
                 // silently never fire. Prefer unshifted or alpha keys.
                 use gtk4_layer_shell::LayerShell;
-                let connector = gtk::gdk::Display::default()
-                    .and_then(|d| d.monitors().item(0).and_downcast::<gtk::gdk::Monitor>())
-                    .and_then(|m| m.connector())
-                    .map(|gs| gs.to_string());
+                let connector = current_monitor_connector(&window);
                 crate::launcher_position::clear(connector.as_deref());
                 window.set_anchor(gtk4_layer_shell::Edge::Left, false);
                 window.set_margin(
@@ -933,8 +793,13 @@ pub(crate) fn install_keyboard_handler(
                 let chips_container = chips_container.clone();
                 let scrolled = scrolled.clone();
                 let controller = std::rc::Rc::clone(&controller);
+                let epoch = controller.current_epoch();
                 fetch_search_history_async(10, move |queries| {
-                    if queries.is_empty() || !entry.text().is_empty() {
+                    if queries.is_empty()
+                        || !entry.text().is_empty()
+                        || controller.current_epoch() != epoch
+                        || controller.history_mode()
+                    {
                         return;
                     }
                     let hits = synthetic_history_hits(&queries);

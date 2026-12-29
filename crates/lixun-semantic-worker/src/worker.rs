@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use lixun_mutation::UpsertedDoc;
@@ -28,16 +29,27 @@ const EMBED_SUB_BATCH_IMAGE: usize = 8;
 pub enum EmbedJob {
     Upsert(UpsertedDoc),
     Delete(String),
+    Shutdown,
 }
 
 pub struct WorkerHandle {
     tx: mpsc::Sender<EmbedJob>,
-    _join: std::thread::JoinHandle<()>,
+    join: std::thread::JoinHandle<()>,
 }
 
 impl WorkerHandle {
     pub fn sender(&self) -> mpsc::Sender<EmbedJob> {
         self.tx.clone()
+    }
+
+    /// Drain previously accepted jobs without waiting for idle producers
+    /// such as a backfill blocked on an IPC callback during shutdown.
+    pub async fn shutdown(self) -> Result<()> {
+        let _ = self.tx.send(EmbedJob::Shutdown).await;
+        drop(self.tx);
+        tokio::task::spawn_blocking(move || self.join.join())
+            .await?
+            .map_err(|_| anyhow::anyhow!("semantic embedding thread panicked"))
     }
 }
 
@@ -83,10 +95,6 @@ pub fn spawn_worker(
         #[cfg(feature = "idle-eviction")]
         supervisor: models.supervisor,
         rx,
-        pending_text: Vec::new(),
-        pending_images: Vec::new(),
-        pending_deletes: Vec::new(),
-        last_flush: Instant::now(),
         flush_count: 0,
     };
 
@@ -95,7 +103,7 @@ pub fn spawn_worker(
         .spawn(move || worker.run())
         .context("spawning semantic embed thread")?;
 
-    Ok(WorkerHandle { tx, _join: join })
+    Ok(WorkerHandle { tx, join })
 }
 
 struct WorkerThread {
@@ -111,10 +119,6 @@ struct WorkerThread {
     #[cfg(feature = "idle-eviction")]
     supervisor: Arc<EmbedderSupervisor>,
     rx: mpsc::Receiver<EmbedJob>,
-    pending_text: Vec<UpsertedDoc>,
-    pending_images: Vec<UpsertedDoc>,
-    pending_deletes: Vec<String>,
-    last_flush: Instant,
     flush_count: u64,
 }
 
@@ -124,109 +128,136 @@ enum Channel {
     Skip,
 }
 
-impl WorkerThread {
-    fn run(mut self) {
-        let flush_period = Duration::from_millis(self.cfg.flush_ms);
-        let batch_size = self.batch_size;
+/// Collect updates by primary key before any journal check. A later
+/// deletion, recreation or return to an already indexed value supersedes
+/// every earlier mutation of that document in this window.
+#[derive(Default)]
+struct EmbedBatch {
+    text: Vec<VersionedDoc>,
+    images: Vec<VersionedDoc>,
+    deletes: Vec<String>,
+}
 
-        loop {
-            let elapsed = self.last_flush.elapsed();
-            let remaining = flush_period.saturating_sub(elapsed);
+struct VersionedDoc {
+    doc: UpsertedDoc,
+    fingerprint: blake3::Hash,
+}
 
-            let recv_result = self.runtime.block_on(async {
-                if remaining.is_zero() {
-                    Ok(self.rx.recv().await)
-                } else {
-                    match tokio::time::timeout(remaining, self.rx.recv()).await {
-                        Ok(msg) => Ok(msg),
-                        Err(_) => Err(()),
-                    }
-                }
-            });
-
-            match recv_result {
-                Ok(Some(job)) => {
-                    if let Err(e) = self.handle_job(job) {
-                        tracing::warn!("semantic embed worker: handle_job failed: {e:#}");
-                    }
-                    if self.pending_text.len() >= batch_size
-                        || self.pending_images.len() >= batch_size
-                        || self.pending_deletes.len() >= batch_size
-                    {
-                        self.flush_text();
-                        self.flush_images();
-                        self.flush_deletes();
-                        self.maybe_compact();
-                    }
-                }
-                Ok(None) => {
-                    self.flush_text();
-                    self.flush_images();
-                    self.flush_deletes();
-                    self.maybe_compact();
-                    tracing::info!("semantic embed worker: channel closed, exiting");
-                    return;
-                }
-                Err(()) => {
-                    self.flush_text();
-                    self.flush_images();
-                    self.flush_deletes();
-                    self.maybe_compact();
-                }
+fn fingerprint(doc: &UpsertedDoc, channel: &str) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(doc.source_instance.as_bytes());
+    hash.update(&[0]);
+    if channel == CHANNEL_IMAGE {
+        if let Some(meta) = doc
+            .doc_id
+            .strip_prefix("fs:")
+            .and_then(|p| std::fs::metadata(p).ok())
+        {
+            hash.update(&meta.len().to_le_bytes());
+            if let Some(modified) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            {
+                hash.update(&modified.as_nanos().to_le_bytes());
             }
         }
+    } else if let Some(body) = &doc.body {
+        hash.update(body.as_bytes());
     }
+    hash.finalize()
+}
 
-    /// True when the journal already holds an embedding for this doc at
-    /// the same mtime — a full reindex re-broadcasts every unchanged
-    /// doc, and re-running ONNX inference over the whole corpus is the
-    /// single most expensive no-op in the system.
-    fn already_embedded(&self, doc: &UpsertedDoc, channel: &str) -> bool {
-        self.journal
-            .lock()
-            .unwrap_or_else(|poisoned| {
-                tracing::warn!(
-                    "semantic embed worker: journal mutex poisoned; recovering inner guard"
-                );
-                poisoned.into_inner()
-            })
-            .is_current(&doc.doc_id, channel, doc.mtime)
-            .unwrap_or(false)
-    }
-
-    fn handle_job(&mut self, job: EmbedJob) -> Result<()> {
-        match job {
-            EmbedJob::Upsert(doc) => match classify(&doc) {
-                Channel::Text => {
-                    if self.already_embedded(&doc, CHANNEL_TEXT) {
-                        tracing::trace!(doc_id = %doc.doc_id, "semantic embed worker: text embedding current, skipping");
-                        return Ok(());
-                    }
-                    self.pending_text.push(doc);
-                    Ok(())
-                }
-                Channel::Image => {
-                    if self.already_embedded(&doc, CHANNEL_IMAGE) {
-                        tracing::trace!(doc_id = %doc.doc_id, "semantic embed worker: image embedding current, skipping");
-                        return Ok(());
-                    }
-                    self.pending_images.push(doc);
-                    Ok(())
-                }
-                Channel::Skip => {
-                    tracing::trace!(
-                        doc_id = %doc.doc_id,
-                        mime = ?doc.mime,
-                        body_present = doc.body.is_some(),
-                        "semantic embed worker: doc skipped (no embeddable signal)"
-                    );
-                    Ok(())
-                }
-            },
-            EmbedJob::Delete(doc_id) => {
-                self.pending_deletes.push(doc_id);
-                Ok(())
+impl EmbedBatch {
+    fn prepare(jobs: HashMap<String, Option<UpsertedDoc>>, journal: &BackfillJournal) -> Self {
+        let mut out = Self::default();
+        for (id, doc) in jobs {
+            match doc {
+                Some(doc) => out.queue_document(doc, journal),
+                None => out.deletes.push(id),
             }
+        }
+        out
+    }
+
+    fn queue_document(&mut self, doc: UpsertedDoc, journal: &BackfillJournal) {
+        let previous = journal.version(&doc.doc_id).unwrap_or_else(|error| {
+            tracing::warn!(%error, "semantic embed worker: journal read failed");
+            None
+        });
+        let (channel, target) = match classify(&doc) {
+            Channel::Text => (CHANNEL_TEXT, &mut self.text),
+            Channel::Image => (CHANNEL_IMAGE, &mut self.images),
+            Channel::Skip => {
+                if previous.is_some() {
+                    self.deletes.push(doc.doc_id);
+                }
+                return;
+            }
+        };
+        let fingerprint = fingerprint(&doc, channel);
+        if let Some(old) = previous {
+            if old.channel != channel {
+                self.deletes.push(doc.doc_id.clone());
+            } else if old.mtime == doc.mtime
+                && old.fingerprint.as_deref() == Some(fingerprint.as_bytes())
+            {
+                return;
+            }
+        }
+        target.push(VersionedDoc { doc, fingerprint });
+    }
+}
+
+async fn next_batch(
+    rx: &mut mpsc::Receiver<EmbedJob>,
+    limit: usize,
+    period: Duration,
+) -> HashMap<String, Option<UpsertedDoc>> {
+    let mut jobs = HashMap::new();
+    let mut next = rx.recv().await;
+    let deadline = tokio::time::Instant::now() + period;
+    while let Some(job) = next {
+        match job {
+            EmbedJob::Upsert(doc) => {
+                jobs.insert(doc.doc_id.clone(), Some(doc));
+            }
+            EmbedJob::Delete(id) => {
+                jobs.insert(id, None);
+            }
+            EmbedJob::Shutdown => {
+                rx.close();
+                break;
+            }
+        }
+        if jobs.len() >= limit || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        next = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .unwrap_or(None);
+    }
+    jobs
+}
+
+impl WorkerThread {
+    fn run(mut self) {
+        let period = Duration::from_millis(self.cfg.flush_ms);
+        loop {
+            let jobs = self
+                .runtime
+                .block_on(next_batch(&mut self.rx, self.batch_size, period));
+            if jobs.is_empty() {
+                return;
+            }
+            let batch = {
+                let journal = self.journal.lock().unwrap_or_else(|e| e.into_inner());
+                EmbedBatch::prepare(jobs, &journal)
+            };
+            self.flush_deletes(batch.deletes);
+            self.flush_text(batch.text);
+            self.flush_images(batch.images);
+            self.maybe_compact();
         }
     }
 
@@ -262,17 +293,10 @@ impl WorkerThread {
         }
     }
 
-    fn flush_deletes(&mut self) {
-        if self.pending_deletes.is_empty() {
+    fn flush_deletes(&mut self, ids: Vec<String>) {
+        if ids.is_empty() {
             return;
         }
-        /* Dedup at flush time as a second line of defence; the
-        broadcaster also dedupes per-batch but a worker can see
-        repeats across flush windows. One LanceDB delete per unique
-        id is far cheaper than one per event. */
-        let mut ids: Vec<String> = std::mem::take(&mut self.pending_deletes);
-        ids.sort_unstable();
-        ids.dedup();
         let store = self.store.clone();
         let ids_for_delete = ids.clone();
         let res = self
@@ -298,12 +322,14 @@ impl WorkerThread {
         }
     }
 
-    fn flush_text(&mut self) {
-        self.last_flush = Instant::now();
-        if self.pending_text.is_empty() {
+    fn flush_text(&mut self, versioned: Vec<VersionedDoc>) {
+        if versioned.is_empty() {
             return;
         }
-        let batch = dedup_by_doc_id(std::mem::take(&mut self.pending_text));
+        let (batch, versions): (Vec<_>, Vec<_>) = versioned
+            .into_iter()
+            .map(|item| (item.doc, item.fingerprint))
+            .unzip();
 
         let texts: Vec<String> = batch
             .iter()
@@ -357,39 +383,13 @@ impl WorkerThread {
             return;
         }
 
-        let now = unix_seconds();
-        let rows: Vec<crate::store::VectorRow> = batch
-            .iter()
-            .zip(vectors.iter())
-            .map(|(doc, vector)| crate::store::VectorRow {
-                doc_id: doc.doc_id.clone(),
-                source_instance: doc.source_instance.clone(),
-                mtime: doc.mtime,
-                vector: vector.clone(),
-            })
-            .collect();
-
+        let rows = vector_rows(&batch, vectors);
         let store = self.store.clone();
         let upsert_res = self
             .runtime
             .block_on(async move { store.upsert_text_batch(&rows).await });
         match upsert_res {
-            Ok(()) => {
-                let mut j = self.journal.lock().unwrap_or_else(|poisoned| {
-                    tracing::warn!(
-                        "semantic embed worker: journal mutex poisoned; recovering inner guard"
-                    );
-                    poisoned.into_inner()
-                });
-                for doc in &batch {
-                    if let Err(e) = j.record(&doc.doc_id, CHANNEL_TEXT, now, doc.mtime) {
-                        tracing::warn!(
-                            doc_id = %doc.doc_id,
-                            "semantic embed worker: journal record failed: {e:#}"
-                        );
-                    }
-                }
-            }
+            Ok(()) => self.record_versions(&batch, versions, CHANNEL_TEXT),
             Err(e) => {
                 tracing::warn!(
                     batch_len = batch.len(),
@@ -399,11 +399,14 @@ impl WorkerThread {
         }
     }
 
-    fn flush_images(&mut self) {
-        if self.pending_images.is_empty() {
+    fn flush_images(&mut self, versioned: Vec<VersionedDoc>) {
+        if versioned.is_empty() {
             return;
         }
-        let batch = dedup_by_doc_id(std::mem::take(&mut self.pending_images));
+        let (batch, versions): (Vec<_>, Vec<_>) = versioned
+            .into_iter()
+            .map(|item| (item.doc, item.fingerprint))
+            .unzip();
 
         let original_paths: Vec<std::path::PathBuf> = batch
             .iter()
@@ -495,39 +498,13 @@ impl WorkerThread {
             return;
         }
 
-        let now = unix_seconds();
-        let rows: Vec<crate::store::VectorRow> = batch
-            .iter()
-            .zip(vectors.iter())
-            .map(|(doc, vector)| crate::store::VectorRow {
-                doc_id: doc.doc_id.clone(),
-                source_instance: doc.source_instance.clone(),
-                mtime: doc.mtime,
-                vector: vector.clone(),
-            })
-            .collect();
-
+        let rows = vector_rows(&batch, vectors);
         let store = self.store.clone();
         let upsert_res = self
             .runtime
             .block_on(async move { store.upsert_image_batch(&rows).await });
         match upsert_res {
-            Ok(()) => {
-                let mut j = self.journal.lock().unwrap_or_else(|poisoned| {
-                    tracing::warn!(
-                        "semantic embed worker: journal mutex poisoned; recovering inner guard"
-                    );
-                    poisoned.into_inner()
-                });
-                for doc in &batch {
-                    if let Err(e) = j.record(&doc.doc_id, CHANNEL_IMAGE, now, doc.mtime) {
-                        tracing::warn!(
-                            doc_id = %doc.doc_id,
-                            "semantic embed worker: journal record failed: {e:#}"
-                        );
-                    }
-                }
-            }
+            Ok(()) => self.record_versions(&batch, versions, CHANNEL_IMAGE),
             Err(e) => {
                 tracing::warn!(
                     batch_len = batch.len(),
@@ -536,25 +513,40 @@ impl WorkerThread {
             }
         }
     }
+    fn record_versions(&self, batch: &[UpsertedDoc], versions: Vec<blake3::Hash>, channel: &str) {
+        let now = unix_seconds();
+        let mut journal = self.journal.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("semantic embed worker: journal mutex poisoned; recovering inner guard");
+            poisoned.into_inner()
+        });
+        for (doc, version) in batch.iter().zip(versions) {
+            if let Err(e) = journal.record(&doc.doc_id, channel, now, doc.mtime, version.as_bytes())
+            {
+                tracing::warn!(
+                    doc_id = %doc.doc_id,
+                    "semantic embed worker: journal record failed: {e:#}"
+                );
+            }
+        }
+    }
 }
 
-/// Collapse repeated upserts of the same doc within one flush window
-/// to the LAST occurrence (newest content). LanceDB's `merge_insert`
-/// rejects the whole batch when two source rows share a doc_id
-/// ("Ambiguous merge inserts are prohibited"), so one hot file that
-/// changed twice between flushes would otherwise poison every batch
-/// it lands in — and waste an embed per duplicate besides.
-fn dedup_by_doc_id(batch: Vec<UpsertedDoc>) -> Vec<UpsertedDoc> {
-    let mut by_id: std::collections::HashMap<String, UpsertedDoc> =
-        std::collections::HashMap::with_capacity(batch.len());
-    for doc in batch {
-        by_id.insert(doc.doc_id.clone(), doc);
-    }
-    by_id.into_values().collect()
+fn vector_rows(batch: &[UpsertedDoc], vectors: Vec<Vec<f32>>) -> Vec<crate::store::VectorRow> {
+    batch
+        .iter()
+        .zip(vectors)
+        .map(|(doc, vector)| crate::store::VectorRow {
+            doc_id: doc.doc_id.clone(),
+            source_instance: doc.source_instance.clone(),
+            mtime: doc.mtime,
+            vector,
+        })
+        .collect()
 }
 
 fn classify(doc: &UpsertedDoc) -> Channel {
-    if doc.mime.as_deref().is_some_and(|m| m.starts_with("image/")) {
+    if doc.doc_id.starts_with("fs:") && doc.mime.as_deref().is_some_and(|m| m.starts_with("image/"))
+    {
         tracing::debug!(
             "classify: doc_id={} mime={:?} -> Channel::Image",
             doc.doc_id,
@@ -594,11 +586,8 @@ fn unix_seconds() -> i64 {
         .unwrap_or(0)
 }
 
-/// Drives a one-shot backfill pass. Walks every doc id known to the
-/// lexical index, skips ids whose channel is already recorded in the
-/// journal, hydrates each remaining doc, and forwards an
-/// [`EmbedJob::Upsert`] into the worker's channel using awaited
-/// `send` so backpressure flows naturally.
+/// Hydrate the current lexical results. The worker compares each final
+/// document against the journal after coalescing pending live updates.
 pub async fn start_backfill(
     search: Arc<dyn lixun_mutation::DocStore>,
     journal: Arc<Mutex<BackfillJournal>>,
@@ -614,28 +603,6 @@ pub async fn start_backfill(
     let mut skipped_errors = 0u64;
     for doc_id in all_ids {
         total += 1;
-        /* Recover from poisoning instead of treating the lookup as
-        "not embedded", which would re-embed every remaining doc. */
-        let already_text = journal
-            .lock()
-            .unwrap_or_else(|poisoned| {
-                tracing::warn!("backfill: journal mutex poisoned; recovering inner guard");
-                poisoned.into_inner()
-            })
-            .was_embedded(&doc_id, CHANNEL_TEXT)
-            .unwrap_or(false);
-        let already_image = journal
-            .lock()
-            .unwrap_or_else(|poisoned| {
-                tracing::warn!("backfill: journal mutex poisoned; recovering inner guard");
-                poisoned.into_inner()
-            })
-            .was_embedded(&doc_id, CHANNEL_IMAGE)
-            .unwrap_or(false);
-        if already_text && already_image {
-            continue;
-        }
-
         // Per-doc failures (callback timeout on one pathological path,
         // transient IPC hiccup) must not abort the whole walk — skip
         // and keep going; the doc stays journal-less and the next
@@ -652,8 +619,10 @@ pub async fn start_backfill(
             continue;
         };
 
-        let body = match hit.body.as_deref() {
-            Some(b) if !b.trim().is_empty() => Some(b.to_string()),
+        // A hydrated hit can contain only a preview of the body. Use
+        // the full text to calculate the same version as a live upsert.
+        let body = match hit.body {
+            Some(body) if body.len() < 64 * 1024 - 3 && !body.trim().is_empty() => Some(body),
             _ => match search.get_body(&doc_id).await {
                 Ok(b) => b,
                 Err(e) => {
@@ -667,7 +636,7 @@ pub async fn start_backfill(
         let doc = UpsertedDoc {
             doc_id: doc_id.clone(),
             source_instance: hit.source_instance.clone(),
-            mtime: 0,
+            mtime: hit.timestamp.unwrap_or_default(),
             mime: hit.mime.clone(),
             body,
         };
@@ -696,4 +665,98 @@ pub async fn start_backfill(
         "semantic backfill: enumeration complete"
     );
     Ok((submitted, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(text: &str) -> UpsertedDoc {
+        UpsertedDoc {
+            doc_id: "fs:/sample".into(),
+            source_instance: "source".into(),
+            mtime: 12,
+            mime: None,
+            body: Some(text.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn last_mutation_wins_even_when_it_is_a_recreation() {
+        let (tx, mut rx) = mpsc::channel(5);
+        tx.send(EmbedJob::Delete("fs:/sample".into()))
+            .await
+            .unwrap();
+        tx.send(EmbedJob::Upsert(sample("new"))).await.unwrap();
+        tx.send(EmbedJob::Shutdown).await.unwrap();
+        let jobs = next_batch(&mut rx, 50, Duration::from_secs(60)).await;
+        assert_eq!(
+            jobs["fs:/sample"].as_ref().unwrap().body.as_deref(),
+            Some("new")
+        );
+        let (tx, mut rx) = mpsc::channel(4);
+        tx.send(EmbedJob::Upsert(sample("old"))).await.unwrap();
+        tx.send(EmbedJob::Delete("fs:/sample".into()))
+            .await
+            .unwrap();
+        drop(tx);
+        let jobs = next_batch(&mut rx, 50, Duration::from_secs(60)).await;
+        assert!(jobs["fs:/sample"].is_none());
+    }
+
+    #[tokio::test]
+    async fn first_job_after_idle_flushes_without_a_second_message() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let period = Duration::from_millis(10);
+        tokio::time::sleep(period * 2).await;
+        tx.send(EmbedJob::Upsert(sample("single"))).await.unwrap();
+        let jobs = tokio::time::timeout(Duration::from_secs(2), next_batch(&mut rx, 50, period))
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1);
+    }
+
+    #[test]
+    fn same_second_changes_and_empty_bodies_invalidate_text_vectors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut journal = BackfillJournal::open(&tmp.path().join("journal")).unwrap();
+        let original = sample("original");
+        journal
+            .record(
+                &original.doc_id,
+                CHANNEL_TEXT,
+                1,
+                original.mtime,
+                fingerprint(&original, CHANNEL_TEXT).as_bytes(),
+            )
+            .unwrap();
+        let prepare = |doc: UpsertedDoc| {
+            EmbedBatch::prepare(HashMap::from([(doc.doc_id.clone(), Some(doc))]), &journal)
+        };
+        assert!(prepare(original).text.is_empty());
+        assert_eq!(prepare(sample("modified")).text.len(), 1);
+        assert_eq!(prepare(sample(" ")).deletes, ["fs:/sample"]);
+        let image = prepare(UpsertedDoc {
+            mime: Some("image/png".into()),
+            ..sample("")
+        });
+        assert_eq!(image.deletes, ["fs:/sample"]);
+        assert_eq!(image.images.len(), 1);
+    }
+
+    #[test]
+    fn existing_journals_refresh_the_first_unversioned_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("legacy");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE progress(doc_id TEXT PRIMARY KEY, channel TEXT, embedded_at INTEGER, mtime INTEGER);
+            INSERT INTO progress VALUES ('fs:/sample','text',1,12);").unwrap();
+        drop(conn);
+        let journal = BackfillJournal::open(&path).unwrap();
+        let batch = EmbedBatch::prepare(
+            HashMap::from([("fs:/sample".into(), Some(sample("upgrade")))]),
+            &journal,
+        );
+        assert_eq!(batch.text.len(), 1);
+    }
 }

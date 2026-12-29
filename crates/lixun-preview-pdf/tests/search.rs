@@ -1,7 +1,6 @@
 //! Integration test: poppler text + find_text round-trip on a real PDF.
 //!
-//! Drives `poppler::Document` directly (no `gtk::init`, no
-//! `DocumentSession`) so the test stays headless and order-independent.
+//! The Poppler checks run headlessly. The search-bar regression needs a display.
 
 use poppler::{Document, FindFlags, Rectangle, SelectionStyle};
 use std::path::PathBuf;
@@ -80,4 +79,40 @@ fn selected_text_round_trips_a_match_rect() {
         }
     }
     panic!("no page had a match for query {query:?}");
+}
+
+#[test]
+#[ignore = "requires a GTK display"]
+fn closing_populated_search_keeps_page_and_returns_focus_to_document() {
+    use gtk::{prelude::*, subclass::prelude::ObjectSubclassIsExt};
+    use lixun_preview_pdf::PdfView;
+
+    gtk::init().unwrap();
+    let view = PdfView::new(fixture_path()).unwrap();
+    let window = gtk::Window::builder()
+        .default_width(440)
+        .default_height(360)
+        .child(&view)
+        .build();
+    window.present();
+    let bar = view.imp().search_bar.borrow().clone().unwrap();
+    let canvas = view.imp().canvas.borrow().clone().unwrap();
+    let search = view.imp().search_state.borrow().clone().unwrap();
+    for _ in 0..2 {
+        view.find_quote("Second page");
+        bar.focus_entry();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while canvas.current_page() != 1 || search.borrow().query.total_matches == 0 {
+            assert!(std::time::Instant::now() < deadline);
+            while glib::MainContext::default().iteration(false) {}
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        bar.emit_by_name::<()>("close-requested", &[]);
+        assert!(!bar.is_visible());
+        assert!(bar.query().is_empty());
+        assert_eq!(search.borrow().query.total_matches, 0);
+        assert_eq!(canvas.current_page(), 1);
+        assert!(view.is_focus());
+    }
+    window.close();
 }

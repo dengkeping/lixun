@@ -26,7 +26,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::Duration;
 
-use lixun_ipc::gui::{GuiCommand, GuiResponse, gui_socket_path, read_frame_sync, write_frame_sync};
+use lixun_ipc::gui::{GuiCommand, GuiResponse, read_frame_sync, write_frame_sync};
 
 use crate::window::LauncherController;
 
@@ -42,9 +42,10 @@ pub(crate) struct ControllerRequest {
 /// Fails the whole process if the socket path is already owned by
 /// another running `lixun-gui` (probed via `GuiCommand::Ping`). Stale
 /// socket files from crashed peers are unlinked.
-pub(crate) fn start(controller: std::rc::Rc<LauncherController>) -> anyhow::Result<()> {
-    let path = gui_socket_path();
-
+pub(crate) fn start(
+    path: std::path::PathBuf,
+    handle: impl Fn(GuiCommand) -> GuiResponse + 'static,
+) -> anyhow::Result<()> {
     if path.exists() {
         let probe = UnixStream::connect(&path).ok().and_then(|mut s| {
             let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
@@ -72,7 +73,7 @@ pub(crate) fn start(controller: std::rc::Rc<LauncherController>) -> anyhow::Resu
 
     glib::spawn_future_local(async move {
         while let Ok(req) = rx.recv().await {
-            let resp = dispatch(&controller, req.cmd);
+            let resp = handle(req.cmd);
             let _ = req.reply.send(resp);
         }
         tracing::debug!("gui_server: controller dispatch future exited");
@@ -87,7 +88,7 @@ pub(crate) fn start(controller: std::rc::Rc<LauncherController>) -> anyhow::Resu
     Ok(())
 }
 
-fn dispatch(controller: &LauncherController, cmd: GuiCommand) -> GuiResponse {
+pub(crate) fn dispatch(controller: &LauncherController, cmd: GuiCommand) -> GuiResponse {
     match cmd {
         GuiCommand::Show => GuiResponse::Ok {
             visible: controller.show(),

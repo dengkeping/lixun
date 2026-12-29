@@ -3,7 +3,6 @@ use anyhow::Result;
 use gtk::prelude::*;
 use lixun_preview::citations::{self, Citation};
 use std::collections::BTreeMap;
-use std::rc::Rc;
 
 pub(crate) fn install(app: &gtk::Application, parent: &gtk::ApplicationWindow) {
     let action = gtk::gio::SimpleAction::new("collections", None);
@@ -33,28 +32,52 @@ fn show(parent: &gtk::ApplicationWindow) {
     content.set_margin_bottom(12);
     let scroll = gtk::ScrolledWindow::builder().child(&content).build();
     window.set_child(Some(&scroll));
-    match citations::items() {
-        Ok(items) if items.is_empty() => content.append(&gtk::Label::new(Some(
-            "Use “Save quote…” in a preview to start a collection.",
-        ))),
-        Ok(items) => {
-            let mut groups = BTreeMap::new();
-            for (_, item) in items {
-                groups
-                    .entry(item.collection)
-                    .or_insert_with(Vec::new)
-                    .push(item.citation);
-            }
-            for (name, rows) in groups {
-                append_collection(&content, &name, rows);
-            }
-        }
-        Err(e) => content.append(&gtk::Label::new(Some(&e.to_string()))),
-    }
+    let loading = gtk::Label::new(Some("Loading collections…"));
+    content.append(&loading);
     window.present();
+    let content = content.downgrade();
+    glib::spawn_future_local(async move {
+        let result = crate::run_io(load_collections).await;
+        let Some(content) = content.upgrade() else {
+            return;
+        };
+        match result {
+            Ok(groups) if groups.is_empty() => {
+                loading.set_text("Use “Save quote…” in a preview to start a collection.")
+            }
+            Ok(groups) => {
+                content.remove(&loading);
+                for (name, group) in groups {
+                    append_collection(&content, &name, group);
+                }
+            }
+            Err(e) => loading.set_text(&e.to_string()),
+        }
+    });
 }
 
-fn append_collection(content: &gtk::Box, name: &str, rows: Vec<Citation>) {
+#[derive(Default)]
+struct Collection {
+    rows: Vec<(Citation, String)>,
+    markdown: String,
+}
+
+fn load_collections() -> Result<BTreeMap<String, Collection>> {
+    let mut groups = BTreeMap::<String, Collection>::new();
+    for (_, item) in citations::items()? {
+        let group = groups.entry(item.collection).or_default();
+        let note = source_note(&item.citation);
+        if !group.rows.is_empty() {
+            group.markdown.push_str("\n\n");
+        }
+        group.markdown.push_str(&item.citation.markdown());
+        group.rows.push((item.citation, note));
+    }
+    Ok(groups)
+}
+
+fn append_collection(content: &gtk::Box, name: &str, collection: Collection) {
+    let Collection { rows, markdown } = collection;
     let expander = gtk::Expander::builder()
         .label(format!("{name} ({})", rows.len()))
         .expanded(true)
@@ -62,11 +85,6 @@ fn append_collection(content: &gtk::Box, name: &str, rows: Vec<Citation>) {
     let group = gtk::Box::new(gtk::Orientation::Vertical, 6);
     let export = gtk::Button::with_label("Copy collection as Markdown");
     let feedback = gtk::Label::new(None);
-    let markdown = rows
-        .iter()
-        .map(Citation::markdown)
-        .collect::<Vec<_>>()
-        .join("\n\n");
     let note = feedback.clone();
     export.connect_clicked(move |button| {
         button.clipboard().set_text(&markdown);
@@ -74,8 +92,8 @@ fn append_collection(content: &gtk::Box, name: &str, rows: Vec<Citation>) {
     });
     group.append(&export);
     group.append(&feedback);
-    for row in rows {
-        append_quote(&group, Rc::new(row), &feedback);
+    for (row, note) in rows {
+        append_quote(&group, row, note, &feedback);
     }
     expander.set_child(Some(&group));
     content.append(&expander);
@@ -90,8 +108,7 @@ fn source_note(row: &Citation) -> String {
     }
 }
 
-fn append_quote(group: &gtk::Box, row: Rc<Citation>, feedback: &gtk::Label) {
-    let note = source_note(&row);
+fn append_quote(group: &gtk::Box, row: Citation, note: String, feedback: &gtk::Label) {
     let label = if note.is_empty() {
         row.title.clone()
     } else {
@@ -107,11 +124,22 @@ fn append_quote(group: &gtk::Box, row: Rc<Citation>, feedback: &gtk::Label) {
     group.append(&quote);
     group.append(&open);
     let feedback = feedback.clone();
-    open.connect_clicked(move |_| {
-        let note = source_note(&row);
-        feedback.set_text(&match open_source(&row) {
-            Ok(()) => note,
-            Err(e) => format!("Cannot open source: {e}"),
+    open.connect_clicked(move |button| {
+        let row = row.clone();
+        let feedback = feedback.clone();
+        button.set_sensitive(false);
+        let button = button.downgrade();
+        glib::spawn_future_local(async move {
+            let result = crate::run_io(move || {
+                let note = source_note(&row);
+                open_source(&row)?;
+                Ok(note)
+            })
+            .await;
+            if let Some(button) = button.upgrade() {
+                button.set_sensitive(true);
+                feedback.set_text(&result.unwrap_or_else(|e| format!("Cannot open source: {e}")));
+            }
         });
     });
 }

@@ -17,11 +17,18 @@ impl WriterSink {
         }
     }
 
+    /// Make pending document mutations visible before the OCR worker
+    /// checks its file snapshot for the final time.
+    pub(crate) async fn wait_for_document(&self) -> Result<()> {
+        self.tx.barrier().await?;
+        Ok(())
+    }
+
     /// Send an `UpsertBody` mutation. The writer task fetches the
     /// doc by `doc_id`, overwrites its `body`, and writes it back.
-    /// No-ops (logged at debug) if the doc is already gone, or
-    /// (logged at warn) if the indexed doc carries an mtime newer
-    /// than `expected_mtime` — the OCR queue row's snapshot of the
+    /// Returns an error if the doc is already gone or
+    /// if the indexed doc carries an mtime different
+    /// from `expected_mtime` — the OCR queue row's snapshot of the
     /// file mtime at enqueue time. Pass `None` only when no snapshot
     /// exists; that disables the lost-update guard.
     ///
@@ -34,13 +41,18 @@ impl WriterSink {
         body: &str,
         expected_mtime: Option<i64>,
     ) -> Result<()> {
+        let (receipt, written) = tokio::sync::oneshot::channel();
         self.tx
             .send(IndexMutation::UpsertBody {
                 doc_id: doc_id.to_string(),
                 body: body.to_string(),
                 expected_mtime,
+                receipt: Some(receipt),
             })
             .await?;
+        written
+            .await
+            .map_err(|_| anyhow::anyhow!("OCR snapshot did not match an indexed document"))??;
         Ok(())
     }
 }

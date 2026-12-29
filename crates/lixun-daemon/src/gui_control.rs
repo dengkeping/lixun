@@ -8,11 +8,13 @@
 //! resulting state in one round trip. See Oracle review
 //! `ses_252098efeffeyaqBhzgvv4TuaI` for the full rationale.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use lixun_ipc::gui::{
-    GuiCommand, GuiResponse, gui_socket_path, read_frame_async, write_frame_async,
+    GuiCommand, GuiResponse, gui_socket_path, read_frame_async, repair_socket_path,
+    write_frame_async,
 };
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
@@ -32,11 +34,27 @@ struct State {
 #[derive(Default)]
 pub struct GuiControl {
     state: Mutex<State>,
+    repair: bool,
 }
 
 impl GuiControl {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn config_repair() -> Self {
+        Self {
+            repair: true,
+            ..Self::default()
+        }
+    }
+
+    fn socket_path(&self) -> PathBuf {
+        if self.repair {
+            repair_socket_path()
+        } else {
+            gui_socket_path()
+        }
     }
 
     /// Currently tracked GUI pid (may be `None` if the process has
@@ -54,6 +72,11 @@ impl GuiControl {
     pub async fn dispatch(self: &Arc<Self>, cmd: GuiCommand) -> anyhow::Result<GuiResponse> {
         let mut state = self.state.lock().await;
 
+        if self.repair && matches!(cmd, GuiCommand::Show | GuiCommand::Toggle) {
+            // An adopted launcher's overlay can otherwise cover the repair window.
+            let _ = send_command(&gui_socket_path(), GuiCommand::Hide, COMMAND_TIMEOUT).await;
+        }
+        let path = self.socket_path();
         let socket_alive = self.socket_responds().await;
         if !socket_alive {
             if let Some(pid) = state.pid.take() {
@@ -66,19 +89,19 @@ impl GuiControl {
             // directly without re-spawning; we just don't track the pid.
             tracing::info!("gui_control: adopting running lixun-gui via existing socket");
             drop(state);
-            return send_command(cmd, COMMAND_TIMEOUT).await;
+            return send_command(&path, cmd, COMMAND_TIMEOUT).await;
         }
 
         if state.pid.is_none() {
             let pid = self.spawn(Arc::clone(self)).await?;
             state.pid = Some(pid);
-            wait_for_ready().await?;
+            wait_for_ready(&path).await?;
             drop(state);
-            return send_command(cmd, COMMAND_TIMEOUT).await;
+            return send_command(&path, cmd, COMMAND_TIMEOUT).await;
         }
 
         drop(state);
-        send_command(cmd, COMMAND_TIMEOUT).await
+        send_command(&path, cmd, COMMAND_TIMEOUT).await
     }
 
     /// Daemon shutdown path. Three-stage escalation: (1) send
@@ -97,7 +120,7 @@ impl GuiControl {
 
         let quit_result = tokio::time::timeout(
             QUIT_GRACE_PERIOD,
-            send_command(GuiCommand::Quit, QUIT_GRACE_PERIOD),
+            send_command(&self.socket_path(), GuiCommand::Quit, QUIT_GRACE_PERIOD),
         )
         .await;
 
@@ -128,17 +151,8 @@ impl GuiControl {
         kill_hard(pid);
     }
 
-    /// Called by the spawn-watcher task when the GUI process exits
-    /// unexpectedly (any exit outside of `shutdown`).
-    async fn on_child_exit(&self, pid: u32) {
-        let mut state = self.state.lock().await;
-        if state.pid == Some(pid) {
-            state.pid = None;
-        }
-    }
-
     async fn socket_responds(&self) -> bool {
-        let path = gui_socket_path();
+        let path = self.socket_path();
         if !path.exists() {
             return false;
         }
@@ -160,7 +174,7 @@ impl GuiControl {
     }
 
     async fn spawn(&self, self_arc: Arc<GuiControl>) -> anyhow::Result<u32> {
-        let mut cmd = tokio::process::Command::new("lixun-gui");
+        let mut cmd = std::process::Command::new("lixun-gui");
         let env = session_env::discover_gui_env_async().await;
         for (k, v) in &env {
             cmd.env(k, v);
@@ -175,17 +189,20 @@ impl GuiControl {
         // first Super+Space after a daemon restart appears to do
         // nothing and the user has to press it twice.
         cmd.env("LIXUN_GUI_SERVICE_SPAWN", "1");
+        if self.repair {
+            cmd.arg("--config-repair");
+        }
         let mut child = cmd.spawn()?;
-        let pid = child
-            .id()
-            .ok_or_else(|| anyhow::anyhow!("spawned lixun-gui has no pid"))?;
+        let pid = child.id();
         tracing::info!(
             "gui_control: spawned lixun-gui pid={} env_keys={:?}",
             pid,
             env.keys().collect::<Vec<_>>()
         );
-        tokio::spawn(async move {
-            let status = child.wait().await;
+        // A process launched to repair an invalid config can outlive the
+        // bootstrap runtime. Always reap it and release the tracked pid.
+        std::thread::spawn(move || {
+            let status = child.wait();
             match &status {
                 Ok(s) if !s.success() => {
                     tracing::warn!("gui_control: lixun-gui pid={} exited {:?}", pid, s);
@@ -197,18 +214,24 @@ impl GuiControl {
                     tracing::warn!("gui_control: lixun-gui pid={} wait failed: {}", pid, e);
                 }
             }
-            self_arc.on_child_exit(pid).await;
+            let mut state = self_arc.state.blocking_lock();
+            if state.pid == Some(pid) {
+                state.pid = None;
+            }
         });
         Ok(pid)
     }
 }
 
-async fn wait_for_ready() -> anyhow::Result<()> {
+async fn wait_for_ready(path: &Path) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     loop {
         if matches!(
-            tokio::time::timeout_at(deadline, send_command(GuiCommand::Ping, COMMAND_TIMEOUT))
-                .await,
+            tokio::time::timeout_at(
+                deadline,
+                send_command(path, GuiCommand::Ping, COMMAND_TIMEOUT)
+            )
+            .await,
             Ok(Ok(GuiResponse::Ok { .. }))
         ) {
             return Ok(());
@@ -223,10 +246,13 @@ async fn wait_for_ready() -> anyhow::Result<()> {
     }
 }
 
-async fn send_command(cmd: GuiCommand, timeout: Duration) -> anyhow::Result<GuiResponse> {
-    let path = gui_socket_path();
+async fn send_command(
+    path: &Path,
+    cmd: GuiCommand,
+    timeout: Duration,
+) -> anyhow::Result<GuiResponse> {
     let fut = async {
-        let mut stream = UnixStream::connect(&path).await?;
+        let mut stream = UnixStream::connect(path).await?;
         write_frame_async(&mut stream, &cmd).await?;
         let resp: GuiResponse = read_frame_async(&mut stream).await?;
         Ok::<GuiResponse, anyhow::Error>(resp)

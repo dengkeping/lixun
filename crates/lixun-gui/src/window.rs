@@ -79,44 +79,90 @@ pub fn compute_render_plan(hits: &[Hit], top_hit: Option<&DocId>) -> RenderPlan 
     }
 }
 
-pub(crate) type CategoryFilter = std::rc::Rc<std::cell::Cell<Option<Category>>>;
-
-/// Frozen snapshot of a user search session, captured on hide and
-/// restored on show. Mirrors Spotlight's UX: if the user dismisses
-/// the launcher without launching anything (Escape, focus-loss,
-/// toggle-off, preview), their query, results, and selection
-/// survive so the next show picks up exactly where they left off.
-/// The restored query is presented fully selected, so typing
-/// replaces it wholesale (the Spotlight contract) while Enter and
-/// the arrows still act on the restored results.
-///
-/// Only a launch action (Enter, double-click, calculator copy)
-/// clears this cache — everything else keeps it. A silent
-/// background re-search is issued on restore so the displayed rows
-/// reflect any fs-watcher or gloda updates that happened while the
-/// launcher was hidden.
-#[derive(Clone)]
-pub(crate) struct SessionSnapshot {
-    pub(crate) query: String,
-    pub(crate) hits: Vec<lixun_core::Hit>,
-    /// DocId of the selected hit at hide time. Restored by DocId
-    /// rather than by index because the silent refresh may reorder
-    /// the list; matching on identity keeps the cursor on the same
-    /// logical item (or falls back to index 0 if it's gone).
-    pub(crate) selected_doc_id: Option<String>,
-    /// Which category chip was active. `None` = "All".
-    pub(crate) category: Option<Category>,
-    /// Which chip button index was active (0..4). Saved separately
-    /// from `category` because chip 0 is All (category=None) but
-    /// distinct from a future explicit "uncategorized" filter.
-    pub(crate) chip_index: usize,
-    /// Vertical scroll position of the results list at hide time.
-    /// Restored by writing into the scrolled window's vadjustment
-    /// after the model is repopulated; without this the list jumps
-    /// back to the top on every reopen even when the cursor is far
-    /// down the results.
-    pub(crate) scroll_position: f64,
+/// A result may be acted on only after the current request has produced rows.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ResultPhase {
+    #[default]
+    Current,
+    Waiting(u64),
+    OpenOnFinal(u64),
+    Unavailable,
 }
+
+#[derive(Default)]
+pub(crate) struct ResultActivation(std::cell::Cell<ResultPhase>);
+
+impl ResultActivation {
+    pub(crate) fn current(&self) -> bool {
+        self.0.get() == ResultPhase::Current
+    }
+
+    fn begin(&self, epoch: u64) {
+        self.0.set(ResultPhase::Waiting(epoch));
+    }
+
+    fn defer_primary(&self) {
+        if let ResultPhase::Waiting(epoch) = self.0.get() {
+            self.0.set(ResultPhase::OpenOnFinal(epoch));
+        }
+    }
+
+    fn cancel_deferred(&self) {
+        if let ResultPhase::OpenOnFinal(epoch) = self.0.get() {
+            self.begin(epoch);
+        }
+    }
+
+    /// Keep the request alive across visibility changes, including between
+    /// Initial and Final. A dismissed window must never launch a late reply.
+    fn on_hide(&self, session_epoch: &AtomicU64, empty: bool) {
+        self.cancel_deferred();
+        if empty {
+            // Discard pending recents/history callbacks on an idle launcher.
+            session_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn present_initial(&self, epoch: u64) {
+        if self.0.get() == ResultPhase::Waiting(epoch) {
+            self.mark_current();
+        }
+    }
+
+    fn finish(&self, epoch: u64) -> bool {
+        let phase = self.0.get();
+        if phase == ResultPhase::Waiting(epoch) || phase == ResultPhase::OpenOnFinal(epoch) {
+            self.mark_current();
+        }
+        phase == ResultPhase::OpenOnFinal(epoch)
+    }
+
+    fn mark_current(&self) {
+        self.0.set(ResultPhase::Current);
+    }
+
+    fn needs_retry(&self) -> bool {
+        self.0.get() == ResultPhase::Unavailable
+    }
+
+    fn invalidate(&self) {
+        self.0.set(ResultPhase::Unavailable);
+    }
+}
+
+fn can_open_on_final(hit: &Hit) -> bool {
+    use lixun_core::Action;
+    !crate::factory::is_synthetic_doc_id(&hit.id.0)
+        && matches!(
+            &hit.action,
+            Action::OpenFile { .. }
+                | Action::OpenEmbedded { .. }
+                | Action::ShowInFileManager { .. }
+                | Action::Launch { .. }
+        )
+}
+
+pub(crate) type CategoryFilter = std::rc::Rc<std::cell::Cell<Option<Category>>>;
 
 pub(crate) const DEFAULT_TOP_MARGIN: i32 = 140;
 
@@ -156,20 +202,12 @@ pub(crate) struct LauncherController {
     session_epoch: Arc<AtomicU64>,
     just_showed_until: std::rc::Rc<std::cell::Cell<Instant>>,
     filter: gtk::CustomFilter,
-    /// Snapshot of the last dismissed-but-not-launched session.
-    /// Populated by `persist_session` on soft hide, consumed by
-    /// `restore_session` on next show, emptied by `clear_session`
-    /// on any launch action.
-    cached_session: std::rc::Rc<std::cell::RefCell<Option<SessionSnapshot>>>,
-    #[allow(dead_code)]
     ipc: IpcClient,
-    /// Latch set by `restore_session` so the entry's
-    /// connect_changed handler can short-circuit its debounced
-    /// search. Critical for selection preservation — see
-    /// `restore_session` docstring.
-    is_restoring: std::rc::Rc<std::cell::Cell<bool>>,
+    max_results: u32,
+    last_requested_limit: std::rc::Rc<std::cell::Cell<u32>>,
+    visits: std::rc::Rc<crate::saved_searches::Visits>,
     /// True when the user has explicitly moved the cursor off the
-    /// top row (↑ / ↓ / click / restored via cached session). The
+    /// top row (↑ / ↓ / click). The
     /// response poller only preserves selection by DocId when this
     /// is true; a fresh keystroke, which clears the flag, makes the
     /// poller always snap to row 0 so ranking order wins (Spotlight
@@ -179,8 +217,7 @@ pub(crate) struct LauncherController {
     /// the new ranking happens to place it (reported as "ends up in
     /// middle of list after second query").
     user_selected_override: std::rc::Rc<std::cell::Cell<bool>>,
-    #[allow(dead_code)]
-    searching_indicator: std::rc::Rc<std::cell::Cell<bool>>,
+    activation: std::rc::Rc<ResultActivation>,
     /// True between Space-to-preview and Escape/launch. While true,
     /// arrow-key selection changes fan out to the preview daemon
     /// (debounced) so the user sees the highlighted row rendered
@@ -197,9 +234,6 @@ pub(crate) struct LauncherController {
     /// `[gui] show_recents`: render the daemon's frecency hits when
     /// the launcher opens on an empty query (O4).
     show_recents_enabled: bool,
-    /// Pre-rendered key-hint line for the idle/results footer (O3),
-    /// built once from the resolved keybindings.
-    hint_line: String,
     /// Pending debounce for selection-driven preview updates. 50ms
     /// per Oracle compromise: short enough that the user sees the
     /// preview track their arrows, long enough that holding an
@@ -210,17 +244,13 @@ pub(crate) struct LauncherController {
     /// protects against races we don't debounce out — this is a
     /// belt-and-suspenders design (Oracle #10).
     preview_debounce: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>>,
-    /// Pre-slide layer-shell position, saved while preview mode holds
-    /// the launcher out of the preview's way (left-edge tuck in
-    /// window-managed placement, centered in the left column in
-    /// overlay placement — see `slide_for_preview`). `None` when not
-    /// slid.
-    /// Restored verbatim on preview exit and NEVER written to the
-    /// persistent per-monitor position store — the slide is a
-    /// transient layout, not a user preference. (A Super+drag during
-    /// preview mode still persists its own position for future cold
-    /// starts, but exit restores the pre-slide layout for this
-    /// session.)
+    /// An overlapping preview temporarily unmapped this window. The next
+    /// show must reuse its monitor and placement, even if the pointer moved.
+    hidden_for_preview: std::cell::Cell<bool>,
+    /// Deferred unmap for an animated dismissal. A subsequent show cancels it.
+    pending_hide: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>>,
+    /// Original anchors and margins while the launcher shares an output
+    /// with a right-anchored overlay preview.
     preview_slide_saved: std::cell::RefCell<Option<crate::preview_layout::SavedSlidePosition>>,
     /// `[gui] preview_width_percent` from the shared daemon config,
     /// used with `preview_max_width_px` to predict the width the
@@ -230,11 +260,7 @@ pub(crate) struct LauncherController {
     preview_width_percent: u8,
     /// `[gui] preview_max_width_px` companion cap for the prediction.
     preview_max_width_px: i32,
-    /// Slide target resolved once at build from
-    /// `[gui] preview_placement` and runtime layer-shell support:
-    /// `WindowManaged` tucks the launcher against the left edge,
-    /// `OverlayColumn` centers it in the column beside the
-    /// right-anchored overlay preview.
+    /// Only a right-anchored overlay preview enables side-by-side placement.
     slide_mode: crate::preview_layout::SlideMode,
     /// K9: true while the Up-arrow history list is showing. Makes
     /// history modal: Escape clears the list instead of hiding the
@@ -244,51 +270,52 @@ pub(crate) struct LauncherController {
 }
 
 impl LauncherController {
+    pub(crate) fn rows_current(&self) -> bool {
+        self.activation.current()
+    }
+
+    pub(crate) fn defer_primary(&self) {
+        self.activation.defer_primary();
+    }
+
+    pub(crate) fn cancel_deferred(&self) {
+        self.activation.cancel_deferred();
+    }
+
+    fn begin_search(&self, epoch: u64) {
+        self.activation.begin(epoch);
+        self.scrolled.set_sensitive(false);
+        self.status.widget().set_sensitive(false);
+        self.cancel_preview_debounce();
+    }
+
+    fn enable_results(&self) {
+        self.scrolled.set_sensitive(true);
+        self.status.widget().set_sensitive(true);
+    }
+
     pub(crate) fn is_visible(&self) -> bool {
-        self.window.is_visible()
+        self.window.is_visible() && self.pending_hide.borrow().is_none()
     }
 
     /// Make the window visible. Returns the resulting visibility
     /// (`true` on success). Recomputes the monitor so re-shows track
     /// the pointer across multi-monitor setups.
     ///
-    /// If a session snapshot was cached by the previous soft-hide,
-    /// restore it before presenting: the user sees their prior
-    /// query, results, and selection immediately (no flash of empty
-    /// launcher), with a silent background refresh catching the
-    /// results up to any index changes that happened in between.
+    /// Keep the live model, selection and saved-search controls across
+    /// dismissals. A failed transport is retried on the next show.
     pub(crate) fn show(&self) -> bool {
-        // Already visible: nothing to restore. Avoids snapshot consumption
-        // when the daemon dispatches Show after a preview close while the
-        // launcher stayed visible (Phase 1 xdg-toplevel preview UX).
-        // Without this guard, take() drains cached_session and a stale
-        // empty snapshot wipes the live results.
-        if self.window.is_visible() {
+        if self.is_visible() {
             return true;
         }
-        self.recompute_monitor();
+        self.cancel_pending_hide();
+        let restore_placement = self.hidden_for_preview.replace(false);
+        if !restore_placement || crate::ipc::launcher_monitor(&self.window).is_none() {
+            self.recompute_monitor();
+        }
 
-        let snapshot = self.cached_session.borrow_mut().take();
-        tracing::debug!(snapshot_present = snapshot.is_some(), "show launcher");
-        if let Some(snapshot) = snapshot {
-            // If the live UI already matches the snapshot (same query
-            // and the model is non-empty), the previous hide() left
-            // everything in place — just present the window. Skipping
-            // restore_session avoids a full model rebuild on every
-            // ESC→toggle cycle: model rows, selection, scroll position
-            // and entry text are already correct, and re-populating
-            // resets vadjustment to 0 which we then have to chase with
-            // a retry-poll. Falls through to restore_session only on
-            // the cold path (model was scrubbed, or this is a fresh
-            // GUI process started by the daemon).
-            let live_query = self.entry.text().to_string();
-            let model_populated = self.model.n_items() > 0;
-            if model_populated && live_query == snapshot.query {
-                tracing::info!("gui: show() reusing live state, skipping restore_session");
-            } else {
-                tracing::debug!(hits = snapshot.hits.len(), "restoring launcher session");
-                self.restore_session(&snapshot);
-            }
+        if self.activation.needs_retry() && !self.entry.text().is_empty() {
+            self.repeat_search(self.last_requested_limit.get());
         }
 
         // Empty launcher: no session to restore — offer the user's
@@ -337,12 +364,7 @@ impl LauncherController {
         true
     }
 
-    /// Soft-hide: make the window invisible but keep the current
-    /// session (query + results + selection) in `cached_session` so
-    /// the next `show()` restores it. This is the Spotlight-style
-    /// default for every dismiss that is NOT a launch action
-    /// (Escape, focus-loss, toggle-off, preview-open, preview-close).
-    /// Does NOT exit the process; only `quit()` does.
+    /// A dismissal keeps the current query and selection in the live model.
     pub(crate) fn hide(&self) -> bool {
         // Reset the flag WITHOUT dismissing the preview: sending
         // PreviewHide on this path would tear down a preview that is
@@ -352,17 +374,20 @@ impl LauncherController {
         // `set_preview_mode_active` funnel so the preview-mode slide
         // is restored (and the preview debounce cancelled) exactly
         // like every other exit path.
+        self.hidden_for_preview.set(false);
         self.set_preview_mode_active(false);
-        self.persist_session();
+        self.activation
+            .on_hide(&self.session_epoch, self.entry.text().is_empty());
         self.animate_hide();
         false
     }
 
     /// Hard-hide: clear the session completely, then hide. Used by
     /// every launch-completing action (Enter, primary/secondary,
-    /// double-click, calculator copy) where the user has finished
+    /// double-click) where the user has finished
     /// the task and expects a fresh launcher next time.
     pub(crate) fn clear_and_hide(&self) -> bool {
+        self.hidden_for_preview.set(false);
         self.cancel_preview_debounce();
         // A completed launch dismisses a live preview too — leaving
         // its toplevel behind after the launcher vanished orphans it.
@@ -385,7 +410,17 @@ impl LauncherController {
         }
     }
 
+    fn cancel_pending_hide(&self) {
+        if let Some(timer) = self.pending_hide.borrow_mut().take() {
+            timer.remove();
+            self.window.remove_css_class("lixun-hiding");
+        }
+    }
+
     fn animate_hide(&self) {
+        if !self.is_visible() {
+            return;
+        }
         self.window.remove_css_class("lixun-showing");
         if !animations_enabled() {
             // Reduced motion: no .lixun-hiding keyframe, no 120 ms
@@ -396,12 +431,17 @@ impl LauncherController {
         self.window.add_css_class("lixun-hiding");
 
         let window_weak = self.window.downgrade();
-        glib::timeout_add_local_once(Duration::from_millis(120), move || {
-            if let Some(w) = window_weak.upgrade() {
-                w.set_visible(false);
-                w.remove_css_class("lixun-hiding");
-            }
-        });
+        let pending = std::rc::Rc::clone(&self.pending_hide);
+        *self.pending_hide.borrow_mut() = Some(glib::timeout_add_local_once(
+            Duration::from_millis(120),
+            move || {
+                pending.borrow_mut().take();
+                if let Some(w) = window_weak.upgrade() {
+                    w.set_visible(false);
+                    w.remove_css_class("lixun-hiding");
+                }
+            },
+        ));
     }
 
     /// Idle "Recent" section (O4): when the launcher shows with an
@@ -424,9 +464,12 @@ impl LauncherController {
         let filter = self.filter.clone();
         let scrolled = self.scrolled.clone();
         let status = std::rc::Rc::clone(&self.status);
-        let hints = self.hint_line.clone();
+        let history = self.history_mode.clone();
         crate::ipc::fetch_recents_async(RECENTS_LIMIT, move |mut hits| {
-            if session_epoch.load(Ordering::SeqCst) != epoch || !entry.text().is_empty() {
+            if session_epoch.load(Ordering::SeqCst) != epoch
+                || !entry.text().is_empty()
+                || history.get()
+            {
                 return;
             }
             if hits.is_empty() {
@@ -442,7 +485,7 @@ impl LauncherController {
             }
             scrolled.set_visible(true);
             scrolled.set_vexpand(false);
-            status.show_hints(&hints);
+            status.show_result_hints();
         });
     }
 
@@ -453,8 +496,14 @@ impl LauncherController {
     /// keep scrubbing results. The regular `hide()` remains the
     /// dismissal path and continues to reset preview mode.
     pub(crate) fn soft_hide(&self) -> bool {
-        self.persist_session();
-        self.animate_hide();
+        if self.window.is_visible() {
+            self.hidden_for_preview.set(true);
+            self.cancel_pending_hide();
+            self.activation
+                .on_hide(&self.session_epoch, self.entry.text().is_empty());
+            self.window.remove_css_class("lixun-showing");
+            self.window.set_visible(false);
+        }
         false
     }
 
@@ -487,7 +536,7 @@ impl LauncherController {
     /// daemon just sends `GuiCommand::Toggle`, the GUI inspects
     /// `window.is_visible()` and picks show or hide.
     pub(crate) fn toggle(&self) -> bool {
-        if self.window.is_visible() {
+        if self.is_visible() || self.hidden_for_preview.get() {
             // Super+Space with a preview open dismisses both:
             // hiding only the launcher would orphan the preview
             // toplevel with no keyboard path back to it.
@@ -507,20 +556,9 @@ impl LauncherController {
         }
     }
 
-    /// Drop only the cached session snapshot without touching the
-    /// live UI state. Called by `GuiCommand::ClearSession` from the
-    /// daemon after a preview process exits with the "launched"
-    /// sentinel — the launcher is already hidden (persist_session
-    /// fired during the Space → preview handoff), and we only need
-    /// to invalidate the cache so the next show opens blank.
-    ///
-    /// The UI still needs scrubbing despite being invisible:
-    /// persist_session deliberately leaves entry/model/selection
-    /// populated so restore_session can flash them back instantly
-    /// on the next show. Without a scrub here, that stale state
-    /// becomes visible the moment the user hits Super+Space.
+    /// A successful launch from preview also ends the hidden GUI session.
     pub(crate) fn drop_cached_session(&self) {
-        self.scrub_ui();
+        self.clear_session();
     }
 
     /// Mark the selection as user-chosen so the response poller's
@@ -532,59 +570,27 @@ impl LauncherController {
         self.user_selected_override.set(true);
     }
 
-    /// Single funnel for preview-mode transitions. Every enter path
-    /// (keymap `quick_look` / `quick_look_alt`) and every exit path
-    /// (keymap Escape/typing/launch, `dismiss_active_preview`,
-    /// `hide`, `GuiCommand::ExitPreviewMode`, the daemon's
-    /// preview-error path) goes through here, which is what lets the
-    /// slide-beside-preview layout stay balanced: enter slides the
-    /// launcher into the left column, exit restores the exact saved
-    /// position. Both legs are idempotent — the saved-position slot
-    /// guards re-entry, so a repeated `true` cannot re-save a slid
-    /// position and a repeated `false` cannot double-restore.
+    /// Keep preview navigation, geometry reports and the reversible overlay
+    /// placement in sync for keyboard and row-menu requests.
     pub(crate) fn set_preview_mode_active(&self, active: bool) {
         self.preview_mode_active.set(active);
         if active {
             self.slide_for_preview();
+            report_launcher_geometry(&self.window);
         } else {
             self.cancel_preview_debounce();
             self.restore_preview_slide();
         }
     }
 
-    /// Slide the launcher out of the incoming preview's way. Saves
-    /// the current anchors/margins first so `restore_preview_slide`
-    /// can put them back exactly. The target depends on `slide_mode`
-    /// ([`crate::preview_layout::slide_left_margin`]):
-    ///
-    /// * `WindowManaged` (`[gui] preview_placement = "window"`, the
-    ///   default): tuck against the left screen edge. The WM owns
-    ///   the preview's placement, so with typical centered placement
-    ///   this minimises the initial overlap; any residue is
-    ///   user-recoverable by dragging the preview.
-    /// * `OverlayColumn` (`"overlay"` with layer-shell): center in
-    ///   the left column beside the right-anchored overlay preview.
-    ///   When the column is too narrow the slide is skipped
-    ///   entirely: the preview process applies the same fits
-    ///   predicate to the geometry we report and soft-hides the
-    ///   launcher instead (`PreviewEvent::SetLauncherVisible(false)`
-    ///   → `GuiCommand::SoftHide`), which preserves preview mode.
+    /// Center the launcher beside a right-anchored overlay if it fits.
+    /// A normal preview leaves both the launcher's anchors and margins alone.
     fn slide_for_preview(&self) {
         use gtk4_layer_shell::{Edge, LayerShell};
         if self.preview_slide_saved.borrow().is_some() {
-            return; // already slid
+            return;
         }
-        // Use the monitor the launcher surface actually occupies —
-        // the same one `current_monitor_connector` reports to the
-        // daemon for the preview request, so the slide math and the
-        // preview surface agree on the output. Pointer-monitor
-        // fallback only for the unrealized-surface edge case.
-        let monitor = self
-            .window
-            .surface()
-            .and_then(|s| gtk::prelude::WidgetExt::display(&self.window).monitor_at_surface(&s))
-            .or_else(pick_current_monitor);
-        let Some(monitor) = monitor else {
+        let Some(monitor) = crate::ipc::launcher_monitor(&self.window) else {
             return;
         };
         let mon_w = monitor.geometry().width();
@@ -621,10 +627,6 @@ impl LauncherController {
             launcher_w,
             preview_w
         );
-        // Tell the daemon (and through it the preview process) where
-        // the launcher now sits, so the preview's fits-beside check
-        // runs against the slid rect.
-        report_launcher_geometry(&self.window);
     }
 
     /// Undo `slide_for_preview`: restore the exact anchors/margins
@@ -648,8 +650,20 @@ impl LauncherController {
         report_launcher_geometry(&self.window);
     }
 
+    pub(crate) fn open_preview(&self, hit: &Hit) {
+        self.cancel_pending_hide();
+        self.window.set_keyboard_mode(KeyboardMode::OnDemand);
+        self.set_preview_mode_active(true);
+        let monitor = crate::ipc::current_monitor_connector(&self.window);
+        crate::ipc::send_preview_request(hit, monitor, &self.entry.text());
+    }
+
     pub(crate) fn preview_mode_active(&self) -> bool {
         self.preview_mode_active.get()
+    }
+
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.session_epoch.load(Ordering::SeqCst)
     }
 
     pub(crate) fn history_mode(&self) -> bool {
@@ -666,10 +680,7 @@ impl LauncherController {
     pub(crate) fn exit_history_mode(&self) {
         self.history_mode.set(false);
         self.selection.set_autoselect(false);
-        let n = self.model.n_items();
-        for _ in 0..n {
-            self.model.remove(0);
-        }
+        self.model.splice(0, self.model.n_items(), &[]);
         self.selection.set_selected(gtk::INVALID_LIST_POSITION);
         self.selection.set_autoselect(true);
         clear_cached_hits();
@@ -705,25 +716,9 @@ impl LauncherController {
         self.entry.grab_focus();
     }
 
-    /// React to `GuiCommand::ExitPreviewMode` from the daemon: the
-    /// warm preview process reported that the user dismissed its
-    /// window (Escape/Space inside preview), so we must leave
-    /// preview mode and pull keyboard focus back to the launcher.
-    ///
-    /// `grab_focus` alone is insufficient: it only chooses which
-    /// widget is focused *within* a surface that already owns the
-    /// Wayland seat keyboard. When the preview toplevel took the
-    /// seat and then hid, the compositor does not hand the seat
-    /// back to the launcher's layer surface on its own, so arrow
-    /// keys would go nowhere. We rearm the layer-shell keyboard
-    /// interactivity (`arm_layer_shell_focus`) which forces the
-    /// compositor to re-evaluate `keyboard_interactivity` for the
-    /// surface, after which `grab_focus` routes input to the entry.
-    ///
-    /// `activation_token` is preserved on the wire (the preview
-    /// process still mints it as part of its dismissal handshake)
-    /// but unused by this body: layer surfaces are not toplevels
-    /// and do not honour xdg-shell startup IDs.
+    /// Restore the original placement and return keyboard input to the
+    /// search entry when the preview releases the seat. The activation
+    /// token belongs to xdg-shell; our launcher uses layer-shell focus.
     pub(crate) fn exit_preview_mode(&self, activation_token: Option<String>) {
         tracing::info!(
             "gui: exit_preview_mode token_present={} window_visible={} entry_focus={} preview_active={}",
@@ -732,9 +727,25 @@ impl LauncherController {
             self.entry.has_focus(),
             self.preview_mode_active.get()
         );
-        let _ = activation_token;
         self.set_preview_mode_active(false);
-        self.arm_layer_shell_focus();
+        if !self.is_visible() {
+            return;
+        }
+        // An on-demand surface that stayed mapped does not automatically
+        // regain the seat when the preview closes. Request focus for one
+        // committed frame, then return to normal click-away behaviour.
+        self.just_showed_until
+            .set(Instant::now() + Duration::from_millis(JUST_SHOWED_GUARD_MS));
+        self.window.set_keyboard_mode(KeyboardMode::Exclusive);
+        self.entry.grab_focus();
+        let first_frame = std::cell::Cell::new(true);
+        self.window.add_tick_callback(move |window, _| {
+            if first_frame.replace(false) {
+                return glib::ControlFlow::Continue;
+            }
+            window.set_keyboard_mode(KeyboardMode::OnDemand);
+            glib::ControlFlow::Break
+        });
     }
 
     fn cancel_preview_debounce(&self) {
@@ -754,17 +765,12 @@ impl LauncherController {
     }
 
     /// Return every piece of transient UI to the "blank launcher"
-    /// state: drop the cached snapshot, clear the user-selected
+    /// state: clear the user-selected
     /// override, cancel any debounced search, empty the entry,
-    /// collapse chips+status, wipe the results model, and restore
-    /// the selection to INVALID. The `autoselect` toggle around
-    /// the model drain prevents SingleSelection's interpolation
-    /// formula (gtksingleselection.c:253-296) from drifting the
-    /// cursor on the per-row items-changed emissions during the
-    /// remove loop. Callers wrap this with whatever pre-state work
-    /// they need (epoch bump, visibility change, etc.).
+    /// collapse chips+status and wipe the model in one notification.
     fn scrub_ui(&self) {
-        self.cached_session.borrow_mut().take();
+        self.activation.mark_current();
+        self.enable_results();
         self.user_selected_override.set(false);
         self.history_mode.set(false);
 
@@ -778,10 +784,7 @@ impl LauncherController {
         self.filter.changed(gtk::FilterChange::Different);
 
         self.selection.set_autoselect(false);
-        let n = self.model.n_items();
-        for _ in 0..n {
-            self.model.remove(0);
-        }
+        self.model.splice(0, self.model.n_items(), &[]);
         self.selection.set_selected(gtk::INVALID_LIST_POSITION);
         self.selection.set_autoselect(true);
         clear_cached_hits();
@@ -794,144 +797,45 @@ impl LauncherController {
         self.last_query.borrow_mut().clear();
     }
 
-    /// Capture the current session into `cached_session` and then
-    /// quiesce in-flight IPC + debounce without touching the UI
-    /// state (entry text, model items, selection remain intact in
-    /// case of abort — though nothing currently aborts a hide).
-    /// The UI itself gets hidden by `animate_hide`; this method
-    /// only deals with state management.
-    ///
-    /// Called by soft-hide paths: Escape, focus-loss, toggle-off,
-    /// preview invocation. If the current query is empty there is
-    /// no session worth saving — clear the cache instead, so a
-    /// "blank launcher → Escape → Super+Space" cycle doesn't
-    /// restore a ghost of some previous non-empty session.
-    fn persist_session(&self) {
-        self.session_epoch.fetch_add(1, Ordering::SeqCst);
-        if let Some(id) = self.pending_debounce.borrow_mut().take() {
-            id.remove();
-        }
-
+    // Re-issue the query so the daemon applies the category before the limit.
+    fn category_changed(&self) {
         let query = self.entry.text().to_string();
-
-        if query.is_empty() {
-            tracing::info!("gui: persist_session() empty query → CLEARING cached_session");
-            self.cached_session.borrow_mut().take();
-            return;
+        if !query.is_empty() {
+            let epoch = self.session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+            self.begin_search(epoch);
+            if let Some(id) = self.pending_debounce.borrow_mut().take() {
+                id.remove();
+            }
+            *self.last_query.borrow_mut() = query.clone();
+            self.last_requested_limit.set(self.max_results);
+            let _ = self.ipc.request_tx.send((
+                query,
+                self.max_results,
+                epoch,
+                self.current_category.get(),
+            ));
+        } else if self.selection.n_items() == 0 && self.model.n_items() > 0 {
+            // In history/recents the local filter may have hidden every row.
+            if let Some(cat) = self.current_category.get() {
+                self.status.show_empty_filtered(category_chip_label(cat));
+            }
+        } else {
+            self.status.hide();
         }
-
-        let selected_doc_id = {
-            let idx = self.selection.selected();
-            self.selection.item(idx).and_then(|obj| {
-                obj.downcast::<gtk::StringObject>()
-                    .ok()
-                    .map(|s| s.string().to_string())
-            })
-        };
-
-        let hits = with_cached_hits(|h| h.to_vec());
-        let snapshot = SessionSnapshot {
-            query,
-            hits,
-            selected_doc_id,
-            category: self.current_category.get(),
-            chip_index: self.chips.active_index().unwrap_or(0),
-            scroll_position: self.scrolled.vadjustment().value(),
-        };
-        *self.cached_session.borrow_mut() = Some(snapshot);
     }
 
-    /// Restore a `SessionSnapshot` captured by `persist_session`
-    /// into the UI and fire a silent background re-search so the
-    /// displayed rows catch up with any index updates that
-    /// happened while the launcher was hidden.
-    ///
-    /// Two non-obvious gotchas:
-    ///
-    /// - `is_restoring` latch neutralises the entry's
-    ///   connect_changed handler while we call `entry.set_text`.
-    ///   Without it the handler schedules a duplicate debounced
-    ///   search that races our silent refresh; whichever reply
-    ///   wins hits the response poller, which then recomputes
-    ///   the cursor from its own `prior_selected` snapshot and
-    ///   can land on the wrong row.
-    ///
-    /// - `filter.changed` must be called AFTER `update_results`,
-    ///   not only before. FilterListModel does not recompute
-    ///   `n_items` eagerly on child-model append; without the
-    ///   second invalidation the DocId lookup below sees an empty
-    ///   filtered view and falls back to index 0 — which is the
-    ///   exact bug report ("selection always 1st row") this
-    ///   method exists to fix.
-    fn restore_session(&self, snapshot: &SessionSnapshot) {
-        self.is_restoring.set(true);
-
-        self.chips.activate_index(snapshot.chip_index);
-        self.current_category.set(snapshot.category);
-        self.filter.changed(gtk::FilterChange::Different);
-
-        *self.last_query.borrow_mut() = snapshot.query.clone();
-
-        update_results(&self.model, &self.selection, &snapshot.hits, None);
-        self.filter.changed(gtk::FilterChange::Different);
-
-        let selected_idx = snapshot
-            .selected_doc_id
-            .as_deref()
-            .and_then(|want| {
-                (0..self.selection.n_items()).find(|&i| {
-                    self.selection
-                        .item(i)
-                        .and_then(|o| o.downcast::<gtk::StringObject>().ok())
-                        .map(|s| s.string() == want)
-                        .unwrap_or(false)
-                })
-            })
-            .unwrap_or(0);
-        if self.selection.n_items() > 0 {
-            self.selection.set_selected(selected_idx);
-        }
-
-        self.chips.container.set_visible(true);
-        if !snapshot.hits.is_empty() {
-            self.scrolled.set_visible(true);
-            self.scrolled.set_vexpand(false);
-        }
-
-        self.entry.set_text(&snapshot.query);
-        // Restored query arrives fully selected (see the
-        // `SessionSnapshot` docs): first keystroke replaces it.
-        self.entry.select_region(0, -1);
-
-        // Defer scroll restore until after GTK lays out the new rows;
-        // vadjustment.upper() is only valid post-allocate, so calling
-        // set_value() inline here clamps to the current (still-zero)
-        // upper bound and the list lands at the top. ListView is
-        // virtualised and computes upper across several frames as it
-        // measures rows, so retry until upper covers target or we've
-        // burned the budget. 16 ms × 30 ≈ half a second cap.
-        let scrolled = self.scrolled.clone();
-        let target = snapshot.scroll_position;
-        let attempts = std::rc::Rc::new(std::cell::Cell::new(0u32));
-        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
-            let adj = scrolled.vadjustment();
-            let upper = adj.upper() - adj.page_size();
-            if upper >= target || attempts.get() >= 30 {
-                adj.set_value(target.min(upper.max(0.0)));
-                glib::ControlFlow::Break
-            } else {
-                attempts.set(attempts.get() + 1);
-                glib::ControlFlow::Continue
-            }
-        });
-
-        // The restored cursor is user intent from the prior session;
-        // arm the override so the silent refresh's poller run
-        // preserves the DocId we just selected rather than snapping
-        // the cursor to row 0.
-        self.user_selected_override.set(true);
-
-        self.is_restoring.set(false);
+    fn repeat_search(&self, limit: u32) {
+        let query = self.entry.text().to_string();
+        let previous = self.session_epoch.fetch_add(1, Ordering::SeqCst);
+        let epoch = previous + 1;
+        self.visits.resume(previous, epoch);
+        self.last_requested_limit.set(limit);
+        self.begin_search(epoch);
+        self.status.show_loading();
+        let _ = self
+            .ipc
+            .request_tx
+            .send((query, limit, epoch, self.current_category.get()));
     }
 
     fn recompute_monitor(&self) {
@@ -1041,6 +945,12 @@ fn decide_placement(
 /// Read the current window size, falling back to the configured
 /// default width/height before the surface has been measured.
 fn window_size(window: &gtk::ApplicationWindow) -> (i32, i32) {
+    if let Some(surface) = window.surface().filter(|s| s.is_mapped())
+        && surface.width() > 1
+        && surface.height() > 1
+    {
+        return (surface.width(), surface.height());
+    }
     let mut w = window.width();
     let mut h = window.height();
     if w <= 0 {
@@ -1096,27 +1006,115 @@ fn accel_display(accel: &str) -> String {
     }
 }
 
-/// Persistent dimmed key-hint footer (O3), built from the LIVE
-/// resolved keybindings so user rebinds display truthfully.
-fn build_hint_line(kb: &lixun_config::Keybindings) -> String {
-    format!(
-        "{} Open · {} Reveal · {} Preview · {} Actions · ? Shortcuts",
-        accel_display(&kb.primary_action),
-        accel_display(&kb.secondary_action),
-        accel_display(&kb.quick_look),
-        accel_display(&kb.actions_menu),
-    )
+fn build_result_hints(
+    window: &gtk::ApplicationWindow,
+    selection: &gtk::SingleSelection,
+    keys: lixun_config::Keybindings,
+) -> gtk::Label {
+    let label = gtk::Label::builder()
+        .xalign(0.0)
+        .hexpand(true)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["lixun-status-label", "lixun-status-hints"])
+        .build();
+    let weak_label = label.downgrade();
+    let weak_selection = selection.downgrade();
+    let weak_window = window.downgrade();
+    let refresh = move || {
+        let (Some(window), Some(selection), Some(label)) = (
+            weak_window.upgrade(),
+            weak_selection.upgrade(),
+            weak_label.upgrade(),
+        ) else {
+            return;
+        };
+        let item = selection
+            .selected_item()
+            .and_downcast::<gtk::StringObject>();
+        let hit = item.and_then(|item| crate::factory::cached_hit_by_id(item.string().as_str()));
+        let text = result_hints(
+            &keys,
+            gtk::prelude::RootExt::focus(&window).as_ref(),
+            hit.as_ref(),
+        );
+        label.set_label(&text);
+        label.set_tooltip_text(Some(&text));
+    };
+    refresh();
+    let on_select = refresh.clone();
+    selection.connect_selected_item_notify(move |_| on_select());
+    window.connect_focus_widget_notify(move |_| refresh());
+    label
+}
+
+fn result_hints(
+    keys: &lixun_config::Keybindings,
+    focus: Option<&gtk::Widget>,
+    hit: Option<&Hit>,
+) -> String {
+    use lixun_core::{Action, RowMenuVerb};
+    let default_hint = "F1 Shortcuts";
+    let Some(focus) = focus else {
+        return default_hint.into();
+    };
+    let in_entry = focus.ancestor(gtk::Entry::static_type()).is_some();
+    if focus.ancestor(gtk::Popover::static_type()).is_some()
+        || focus.ancestor(gtk::Button::static_type()).is_some()
+        || (!in_entry && focus.ancestor(gtk::ListView::static_type()).is_none())
+    {
+        return default_hint.into();
+    }
+    let mut hints = Vec::new();
+    if let Some(hit) = hit {
+        let label_for = |verb| {
+            hit.row_menu
+                .items
+                .iter()
+                .find(|i| i.verb == verb)
+                .map(|i| i.label.as_str())
+        };
+        let primary = label_for(RowMenuVerb::Open).unwrap_or(match &hit.action {
+            Action::CopyText { .. } => "Copy",
+            Action::ReplaceQuery { .. } => "Select",
+            _ => "Open",
+        });
+        if hit.secondary_action.is_some() {
+            let secondary = label_for(RowMenuVerb::Secondary).unwrap_or("Secondary action");
+            hints.push(format!(
+                "{} {secondary}",
+                accel_display(&keys.secondary_action)
+            ));
+        } else {
+            hints.push(format!("{} {primary}", accel_display(&keys.primary_action)));
+        }
+        if !crate::factory::is_synthetic_doc_id(&hit.id.0) {
+            let preview = if in_entry {
+                &keys.quick_look_alt
+            } else {
+                &keys.quick_look
+            };
+            hints.push(format!("{} Preview", accel_display(preview)));
+        }
+    }
+    hints.push(default_hint.into());
+    hints.join(" · ")
 }
 
 /// Rotating idle placeholder hints (O3). Built from the daemon's
 /// claimed prefixes so plugin-owned prefixes appear without the GUI
 /// naming any plugin (hard-modularity: the strings come from the
 /// generic ClaimedPrefixes fetch).
-fn build_placeholder_hints(claimed_prefixes: &[String]) -> Vec<String> {
+fn build_placeholder_hints(
+    claimed_prefixes: &[String],
+    kb: &lixun_config::Keybindings,
+) -> Vec<String> {
     let mut hints = vec![
         "Search\u{2026}".to_string(),
-        "Space previews · Ctrl+1\u{2026}4 filters".to_string(),
-        "? shows shortcuts".to_string(),
+        format!(
+            "{} previews the selected result",
+            accel_display(&kb.quick_look_alt)
+        ),
+        "F1 shows shortcuts".to_string(),
     ];
     for p in claimed_prefixes {
         hints.push(format!("Type {p} for instant answers"));
@@ -1209,9 +1207,7 @@ pub(crate) fn show_shortcuts_overlay(
 
 /// Resolved path of the user config the settings-menu toggles edit.
 fn user_config_path() -> std::path::PathBuf {
-    dirs::config_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("~/.config"))
-        .join("lixun/config.toml")
+    lixun_config::Config::user_config_path().0
 }
 
 /// Read + parse the user config for the settings-menu toggles. A
@@ -1296,10 +1292,30 @@ fn popup_settings_menu(
     menu.popup();
 }
 
-pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
+/// History, layout suggestions and pagination are controls for the whole page.
+fn category_matches(id: &str, category: Category) -> bool {
+    crate::factory::is_synthetic_doc_id(id)
+        || with_cached_hits(|hits| hits.get(id).is_none_or(|hit| hit.category == category))
+}
+
+fn category_filter(current: CategoryFilter) -> gtk::CustomFilter {
+    gtk::CustomFilter::new(move |obj| {
+        let Some(filter_cat) = current.get() else {
+            return true;
+        };
+        let Some(str_obj) = obj.downcast_ref::<gtk::StringObject>() else {
+            return true;
+        };
+        category_matches(str_obj.string().as_str(), filter_cat)
+    })
+}
+
+pub(crate) fn build_window(
+    app: &gtk::Application,
+    daemon_config: lixun_config::Config,
+) -> Result<std::rc::Rc<LauncherController>> {
     let session_epoch = Arc::new(AtomicU64::new(0));
     let (ipc, ipc_event_rx) = start_ipc_thread(Arc::clone(&session_epoch));
-    let daemon_config = lixun_config::Config::load()?;
 
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -1320,12 +1336,8 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
     // the overlay layer also stacks above EVERY xdg-toplevel — so a
     // WM-managed preview window (`[gui] preview_placement =
     // "window"`, the default) renders UNDER this surface wherever
-    // the two overlap. That is the documented tradeoff of the
-    // draggable preview mode; the launcher slides toward the left
-    // edge during preview mode to minimise the overlap, and
-    // `preview_placement = "overlay"` puts the preview on this same
-    // layer (anchored to the RIGHT edge) for a deterministic
-    // side-by-side layout instead (see `slide_for_preview`).
+    // the two overlap. The preview can temporarily unmap the launcher
+    // there; a right-anchored overlay can share a wide enough output.
     //
     // xdg-foreign-v2 transient parenting is intentionally NOT wired:
     // the protocol restricts zxdg_exporter_v2.export_toplevel to
@@ -1498,24 +1510,7 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
 
     let model = gtk::StringList::new(&[]);
 
-    let filter = gtk::CustomFilter::new({
-        let current = std::rc::Rc::clone(&current_category);
-        move |obj| {
-            let Some(filter_cat) = current.get() else {
-                return true;
-            };
-            let Some(str_obj) = obj.downcast_ref::<gtk::StringObject>() else {
-                return true;
-            };
-            let doc_id = str_obj.string().to_string();
-            with_cached_hits(|hits| {
-                hits.iter()
-                    .find(|h| h.id.0 == doc_id)
-                    .map(|h| h.category == filter_cat)
-                    .unwrap_or(true)
-            })
-        }
-    });
+    let filter = category_filter(current_category.clone());
 
     let filter_model = gtk::FilterListModel::new(Some(model.clone()), Some(filter.clone()));
 
@@ -1527,7 +1522,10 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
     // Built before the factory: the row action handlers surface
     // launch failures through the status bar (they used to vanish
     // into the log).
-    let status_bar = std::rc::Rc::new(StatusBar::new(daemon_config.search.web_engine_url.clone()));
+    let status_bar = std::rc::Rc::new(StatusBar::new(
+        daemon_config.search.web_engine_url.clone(),
+        build_result_hints(&window, &selection, daemon_config.keybindings.clone()),
+    ));
 
     // Shared with the factory rows: click-selection protection (K10)
     // and the popover-open counter that gates the focus-leave hide
@@ -1538,9 +1536,11 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
         std::rc::Rc::new(std::cell::Cell::new(0));
     let keybindings_rc = std::rc::Rc::new(daemon_config.keybindings.clone());
 
+    let activation = std::rc::Rc::new(ResultActivation::default());
     let list_view = gtk::ListView::builder()
         .model(&selection)
         .factory(&create_list_factory(crate::factory::RowFactoryCtx {
+            activation: activation.clone(),
             relative_date_sources: crate::ipc::relative_date_sources(),
             entry: entry.clone(),
             status: std::rc::Rc::clone(&status_bar),
@@ -1594,7 +1594,7 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
     // placeholder only paints on an empty entry, so rotation while
     // text is present is invisible by construction; we still skip
     // the churn in that case.
-    install_rotating_hints(&entry, &claimed_prefixes);
+    install_rotating_hints(&entry, &claimed_prefixes, &daemon_config.keybindings);
 
     // A1: announce the SETTLED selection to screen readers. Focus
     // stays parked on the entry while arrows move the selection, so
@@ -1607,12 +1607,7 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
     let just_showed_until: std::rc::Rc<std::cell::Cell<Instant>> =
         std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
 
-    let cached_session: std::rc::Rc<std::cell::RefCell<Option<SessionSnapshot>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
-    let is_restoring: std::rc::Rc<std::cell::Cell<bool>> =
-        std::rc::Rc::new(std::cell::Cell::new(false));
-    let searching_indicator: std::rc::Rc<std::cell::Cell<bool>> =
-        std::rc::Rc::new(std::cell::Cell::new(false));
+    let last_requested_limit = std::rc::Rc::new(std::cell::Cell::new(max_results));
     let history_mode_flag: std::rc::Rc<std::cell::Cell<bool>> =
         std::rc::Rc::new(std::cell::Cell::new(false));
     let preview_mode_active: std::rc::Rc<std::cell::Cell<bool>> =
@@ -1650,15 +1645,17 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
         session_epoch: Arc::clone(&session_epoch),
         just_showed_until: std::rc::Rc::clone(&just_showed_until),
         filter: filter.clone(),
-        cached_session: std::rc::Rc::clone(&cached_session),
+        visits: visits.clone(),
+        last_requested_limit: last_requested_limit.clone(),
         show_recents_enabled: daemon_config.gui.show_recents,
-        hint_line: build_hint_line(&daemon_config.keybindings),
         ipc: ipc.clone(),
-        is_restoring: std::rc::Rc::clone(&is_restoring),
         user_selected_override: std::rc::Rc::clone(&user_selected_override),
-        searching_indicator: std::rc::Rc::clone(&searching_indicator),
+        activation,
+        max_results,
         preview_mode_active: std::rc::Rc::clone(&preview_mode_active),
         preview_debounce: std::rc::Rc::clone(&preview_debounce),
+        hidden_for_preview: std::cell::Cell::new(false),
+        pending_hide: std::rc::Rc::default(),
         preview_slide_saved: std::cell::RefCell::new(None),
         preview_width_percent: daemon_config.gui.preview_width_percent,
         preview_max_width_px: daemon_config.gui.preview_max_width_px,
@@ -1666,101 +1663,8 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
         history_mode: std::rc::Rc::clone(&history_mode_flag),
     });
 
-    let close_action = gio::SimpleAction::new("close-launcher", None);
-    let controller_for_close = std::rc::Rc::clone(&controller);
-    close_action.connect_activate(move |_, _| {
-        controller_for_close.hide();
-    });
-    app.add_action(&close_action);
-
-    follow_preview_selection(&selection, &window, controller.clone());
-
-    let clear_action = gio::SimpleAction::new("clear-and-hide-launcher", None);
-    let controller_for_clear = std::rc::Rc::clone(&controller);
-    clear_action.connect_activate(move |_, _| {
-        controller_for_clear.clear_and_hide();
-    });
-    app.add_action(&clear_action);
-
-    // R7: page limit of the most recent search this session issued.
-    // The entry handler resets it to `max_results` per keystroke;
-    // the "Show more results" action raises it one ×4 step; the
-    // response handler compares against it to decide whether the
-    // page came back full (append the terminal row) or exhausted.
-    let last_requested_limit: std::rc::Rc<std::cell::Cell<u32>> =
-        std::rc::Rc::new(std::cell::Cell::new(max_results));
-
-    // R7: activating the synthetic "Show more results" row re-issues
-    // the current query with a ×4 limit (one step; the daemon caps at
-    // max_results × 4 bounded by 1000).
-    install_show_more_action(
-        app,
-        entry.clone(),
-        ipc.clone(),
-        session_epoch.clone(),
-        current_category.clone(),
-        last_requested_limit.clone(),
-        max_results,
-    );
-
-    // R5: a chip toggle re-issues the current query with the active
-    // category so the daemon filters PRE-limit — matching mail
-    // ranked below the unfiltered page becomes reachable. Guarded
-    // against restore-time chip writes and the empty query (the
-    // client-side CustomFilter still handles those instantly).
-    {
-        let entry_for_chips = entry.clone();
-        let ipc_for_chips = ipc.clone();
-        let epoch_for_chips = Arc::clone(&session_epoch);
-        let category_for_chips = std::rc::Rc::clone(&current_category);
-        let is_restoring_for_chips = std::rc::Rc::clone(&is_restoring);
-        let limit_for_chips = std::rc::Rc::clone(&last_requested_limit);
-        let status_for_chips = std::rc::Rc::clone(&status_bar);
-        let selection_for_chips = selection.clone();
-        let model_for_chips = model.clone();
-        for button in &chips_rc.buttons {
-            let entry = entry_for_chips.clone();
-            let ipc = ipc_for_chips.clone();
-            let epoch = Arc::clone(&epoch_for_chips);
-            let category = std::rc::Rc::clone(&category_for_chips);
-            let is_restoring = std::rc::Rc::clone(&is_restoring_for_chips);
-            let limit = std::rc::Rc::clone(&limit_for_chips);
-            let status = std::rc::Rc::clone(&status_for_chips);
-            let selection = selection_for_chips.clone();
-            let model = model_for_chips.clone();
-            button.connect_toggled(move |b| {
-                if !b.is_active() || is_restoring.get() {
-                    return;
-                }
-                let q = entry.text().to_string();
-                if !q.is_empty() {
-                    // Fresh page for the new constraint; the reply
-                    // replaces the client-filtered view.
-                    let new_epoch = epoch.fetch_add(1, Ordering::SeqCst) + 1;
-                    limit.set(max_results);
-                    let _ = ipc
-                        .request_tx
-                        .send((q, max_results, new_epoch, category.get()));
-                } else if selection.n_items() == 0 && model.n_items() > 0 {
-                    // No query to re-issue (history/recents view):
-                    // the client-side filter produced a silent void —
-                    // name the category instead (R5).
-                    if let Some(cat) = category.get() {
-                        status.show_empty_filtered(category_chip_label(cat), "");
-                    }
-                } else if q.is_empty() {
-                    status.hide();
-                }
-            });
-        }
-    }
-
-    install_settings_actions(
-        app,
-        &status_bar,
-        semantic_configured,
-        daemon_config.ocr.enabled,
-    );
+    install_launcher_actions(app, &controller);
+    install_settings_actions(app, &status_bar, daemon_config.ocr.enabled);
 
     install_response_handler(
         visits,
@@ -1775,12 +1679,10 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
         std::rc::Rc::clone(&status_bar),
         std::rc::Rc::clone(&last_query),
         std::rc::Rc::clone(&user_selected_override),
-        std::rc::Rc::clone(&searching_indicator),
+        controller.clone(),
         std::rc::Rc::clone(&loading_timer),
-        build_hint_line(&daemon_config.keybindings),
         std::rc::Rc::clone(&semantic_ui),
         std::rc::Rc::clone(&current_category),
-        daemon_config.search.web_engine_url.clone(),
         std::rc::Rc::clone(&last_requested_limit),
         max_results,
     );
@@ -1802,28 +1704,7 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
         });
     }
 
-    // Drain the reaper's launch-failure channel on the GTK main loop.
-    // A helper process that execs fine and dies later fails after the
-    // launcher has hidden, so the status bar cannot carry the
-    // message — raise a desktop notification instead.
-    {
-        let failure_rx = crate::reaper::failure_rx();
-        let app_for_notify = app.clone();
-        glib::spawn_future_local(async move {
-            while let Ok(failure) = failure_rx.recv().await {
-                let body = match failure.code {
-                    Some(code) => format!(
-                        "Couldn't open {} — exited with code {}",
-                        failure.program, code
-                    ),
-                    None => format!("Couldn't open {} — killed by a signal", failure.program),
-                };
-                let notification = gio::Notification::new("Lixun");
-                notification.set_body(Some(&body));
-                app_for_notify.send_notification(None, &notification);
-            }
-        });
-    }
+    notify_launch_failures(app);
 
     let controller_for_empty = std::rc::Rc::clone(&controller);
     install_entry_handler(
@@ -1837,9 +1718,8 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
         std::rc::Rc::clone(&last_query),
         std::rc::Rc::clone(&pending_debounce),
         Arc::clone(&session_epoch),
-        std::rc::Rc::clone(&is_restoring),
         std::rc::Rc::clone(&user_selected_override),
-        std::rc::Rc::clone(&searching_indicator),
+        controller.clone(),
         std::rc::Rc::clone(&loading_timer),
         std::rc::Rc::clone(&claimed_prefixes),
         max_results,
@@ -1875,29 +1755,78 @@ pub(crate) fn build_window(app: &gtk::Application) -> Result<()> {
 
     install_drag_gesture(&window);
 
-    // In daemon-spawned (service) mode the GUI must start hidden
-    // and wait for the daemon's first command. Calling show() here
-    // unconditionally would race the post-spawn Toggle that the
-    // daemon sends as soon as wait_for_ready resolves: the window
-    // is already visible by that point, Toggle inspects
-    // is_visible()=true and hides it, and the user has to press
-    // Super+Space a second time to get the launcher up. The
-    // daemon flags this mode via LIXUN_GUI_SERVICE_SPAWN=1 (see
-    // lixun-daemon/src/gui_control.rs spawn()).
-    //
-    // Standalone launches (`lixun-gui` from a terminal for CSS
-    // inspection or dev work, no daemon) have the variable unset,
-    // so the old "show myself immediately" behaviour is
-    // preserved. README documents GTK_DEBUG=interactive lixun-gui,
-    // that still works.
-    if std::env::var_os("LIXUN_GUI_SERVICE_SPAWN").is_none() {
-        controller.show();
-    }
-
-    crate::gui_server::start(std::rc::Rc::clone(&controller))?;
-
     tracing::info!("Lixun GUI window built");
-    Ok(())
+    Ok(controller)
+}
+
+fn install_launcher_actions(app: &gtk::Application, controller: &std::rc::Rc<LauncherController>) {
+    let preview_action = gio::SimpleAction::new("preview-result", Some(glib::VariantTy::STRING));
+    let preview_controller = std::rc::Rc::downgrade(controller);
+    preview_action.connect_activate(move |_, target| {
+        if let Some(controller) = preview_controller.upgrade()
+            && controller.rows_current()
+            && let Some(hit) = target
+                .and_then(|t| t.str())
+                .and_then(crate::factory::cached_hit_by_id)
+        {
+            controller.open_preview(&hit);
+        }
+    });
+    controller.window.add_action(&preview_action);
+
+    let close_action = gio::SimpleAction::new("close-launcher", None);
+    let controller_for_close = std::rc::Rc::clone(controller);
+    close_action.connect_activate(move |_, _| {
+        controller_for_close.hide();
+    });
+    app.add_action(&close_action);
+
+    follow_preview_selection(
+        &controller.selection,
+        &controller.window,
+        controller.clone(),
+    );
+
+    let clear_action = gio::SimpleAction::new("clear-and-hide-launcher", None);
+    let controller_for_clear = std::rc::Rc::clone(controller);
+    clear_action.connect_activate(move |_, _| {
+        controller_for_clear.clear_and_hide();
+    });
+    app.add_action(&clear_action);
+
+    install_show_more_action(app, controller.clone());
+
+    for button in &controller.chips.buttons {
+        let controller = controller.clone();
+        button.connect_toggled(move |button| {
+            if button.is_active() {
+                controller.category_changed();
+            }
+        });
+    }
+}
+
+// Drain the reaper's launch-failure channel on the GTK main loop.
+// A helper process that execs fine and dies later fails after the
+// launcher has hidden, so the status bar cannot carry the
+// message — raise a desktop notification instead.
+fn notify_launch_failures(app: &gtk::Application) {
+    let failure_rx = lixun_preview::reaper::failure_rx();
+    let app_for_notify = app.clone();
+    glib::spawn_future_local(async move {
+        while let Ok(failure) = failure_rx.recv().await {
+            let body = match failure.code {
+                Some(code) => format!(
+                    "Couldn't open {} — exited with code {}",
+                    failure.program, code
+                ),
+                None => format!("Couldn't open {} — killed by a signal", failure.program),
+            };
+            let notification = gio::Notification::new("Lixun");
+            notification.set_body(Some(&body));
+            app_for_notify.send_notification(None, &notification);
+        }
+    });
 }
 
 fn install_drag_gesture(window: &gtk::ApplicationWindow) {
@@ -1939,9 +1868,8 @@ fn install_drag_gesture(window: &gtk::ApplicationWindow) {
         // monitor and window allocation, anchor Left, and seed
         // base_left with that value.
         if !window_for_begin.is_anchor(gtk4_layer_shell::Edge::Left) {
-            let alloc_width = window_for_begin.width();
-            let monitor_width = gtk::gdk::Display::default()
-                .and_then(|d| d.monitors().item(0).and_downcast::<gtk::gdk::Monitor>())
+            let alloc_width = window_size(&window_for_begin).0;
+            let monitor_width = crate::ipc::launcher_monitor(&window_for_begin)
                 .map(|m| m.geometry().width())
                 .unwrap_or(0);
             let centered_left = ((monitor_width - alloc_width) / 2).max(0);
@@ -2004,21 +1932,12 @@ fn install_drag_gesture(window: &gtk::ApplicationWindow) {
             prev_id.remove();
         }
 
-        let window_clone = window_for_end.clone();
+        report_launcher_geometry(&window_for_end);
+        let connector = crate::ipc::current_monitor_connector(&window_for_end);
         let pending_clone = Rc::clone(&pending_save);
         let source_id =
             glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
-                use gtk4_layer_shell::LayerShell;
-                let top = window_clone.margin(gtk4_layer_shell::Edge::Top);
-                let left = window_clone.margin(gtk4_layer_shell::Edge::Left);
-
-                let connector = gtk::gdk::Display::default()
-                    .and_then(|d| d.monitors().item(0).and_downcast::<gtk::gdk::Monitor>())
-                    .and_then(|m| m.connector())
-                    .map(|gs| gs.to_string());
-
-                crate::launcher_position::save(connector.as_deref(), top, left);
-                report_launcher_geometry(&window_clone);
+                crate::launcher_position::save(connector.as_deref(), new_top, new_left);
                 pending_clone.borrow_mut().take();
             });
         *pending_save.borrow_mut() = Some(source_id);
@@ -2084,35 +2003,20 @@ fn install_super_drag_cursor(
 pub(crate) fn report_launcher_geometry(window: &gtk::ApplicationWindow) {
     tracing::debug!("gui: report_launcher_geometry called");
     use gtk4_layer_shell::LayerShell;
-    let monitor = match pick_current_monitor() {
-        Some(m) => m,
-        None => {
-            tracing::debug!("gui: report_launcher_geometry: no monitor");
-            return;
-        }
+    let Some(monitor) = crate::ipc::launcher_monitor(window) else {
+        return;
     };
-    let connector = match monitor.connector() {
-        Some(s) => s.to_string(),
-        None => {
-            tracing::debug!("gui: report_launcher_geometry: no connector");
-            return;
-        }
+    let Some(connector) = monitor.connector() else {
+        return;
     };
-    let top = window.margin(gtk4_layer_shell::Edge::Top);
-    let mut w = window.width();
-    let mut h = window.height();
-    tracing::debug!("gui: report_launcher_geometry: initial w={} h={}", w, h);
-    if w <= 0 {
-        w = window.default_width();
-    }
-    if h <= 0 {
-        h = window.default_height();
-    }
-    tracing::debug!("gui: report_launcher_geometry: final w={} h={}", w, h);
-    if w <= 0 || h <= 0 {
-        tracing::debug!("gui: report_launcher_geometry: zero size, skipping");
+    let Some(surface) = window.surface().filter(|s| s.is_mapped()) else {
+        return;
+    };
+    let (w, h) = (surface.width(), surface.height());
+    if w <= 1 || h <= 1 {
         return;
     }
+    let top = window.margin(gtk4_layer_shell::Edge::Top);
     let x = if window.is_anchor(gtk4_layer_shell::Edge::Left) {
         window.margin(gtk4_layer_shell::Edge::Left)
     } else {
@@ -2127,7 +2031,7 @@ pub(crate) fn report_launcher_geometry(window: &gtk::ApplicationWindow) {
         w,
         h
     );
-    crate::ipc::send_launcher_geometry(connector, x, top, w, h);
+    crate::ipc::send_launcher_geometry(connector.to_string(), x, top, w, h);
 }
 
 struct SearchResultsView {
@@ -2142,19 +2046,17 @@ struct SearchResultsView {
     status: std::rc::Rc<StatusBar>,
     last_query: std::rc::Rc<std::cell::RefCell<String>>,
     user_selected_override: std::rc::Rc<std::cell::Cell<bool>>,
-    searching_indicator: std::rc::Rc<std::cell::Cell<bool>>,
+    controller: std::rc::Rc<LauncherController>,
     loading_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>>,
-    results_hint_line: String,
     semantic_ui: SemanticUiState,
     current_category: CategoryFilter,
-    web_engine_url: String,
     last_requested_limit: std::rc::Rc<std::cell::Cell<u32>>,
     max_results: u32,
     pending_hits: std::cell::RefCell<Vec<Hit>>,
     last_epoch: std::cell::Cell<u64>,
     initial_timer: std::cell::RefCell<Option<glib::SourceId>>,
     index_status_cache: std::rc::Rc<std::cell::RefCell<Option<IndexStatusSnapshot>>>,
-    index_status_inflight: std::rc::Rc<std::cell::Cell<bool>>,
+    index_status_inflight: PendingEmptyStatus,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2171,12 +2073,10 @@ fn install_response_handler(
     status: std::rc::Rc<StatusBar>,
     last_query: std::rc::Rc<std::cell::RefCell<String>>,
     user_selected_override: std::rc::Rc<std::cell::Cell<bool>>,
-    searching_indicator: std::rc::Rc<std::cell::Cell<bool>>,
+    controller: std::rc::Rc<LauncherController>,
     loading_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>>,
-    results_hint_line: String,
     semantic_ui: SemanticUiState,
     current_category: CategoryFilter,
-    web_engine_url: String,
     last_requested_limit: std::rc::Rc<std::cell::Cell<u32>>,
     max_results: u32,
 ) {
@@ -2192,12 +2092,10 @@ fn install_response_handler(
         status,
         last_query,
         user_selected_override,
-        searching_indicator,
+        controller,
         loading_timer,
-        results_hint_line,
         semantic_ui,
         current_category,
-        web_engine_url,
         last_requested_limit,
         max_results,
         pending_hits: Default::default(),
@@ -2265,7 +2163,9 @@ impl SearchResultsView {
                     id.remove();
                 }
                 self.pending_hits.borrow_mut().clear();
-                self.searching_indicator.set(false);
+                self.controller.activation.invalidate();
+                self.scrolled.set_sensitive(false);
+                self.status.widget().set_sensitive(true);
                 // Keep the query and any rendered results as they
                 // are: an actionable error plus the user's context
                 // beats a scrubbed launcher claiming "No results".
@@ -2294,7 +2194,6 @@ impl SearchResultsView {
             hits.len()
         );
         *self.pending_hits.borrow_mut() = hits;
-        self.searching_indicator.set(true);
 
         if let Some(id) = self.initial_timer.borrow_mut().take() {
             id.remove();
@@ -2315,6 +2214,8 @@ impl SearchResultsView {
         if self.visits.pending(epoch) || hits.is_empty() {
             return;
         }
+        self.controller.activation.present_initial(epoch);
+        self.scrolled.set_sensitive(self.controller.rows_current());
         let prior = self.selected_doc_id();
         let plan = compute_render_plan(&hits, None);
         update_results(&self.model, &self.selection, &plan.hits, None);
@@ -2326,7 +2227,7 @@ impl SearchResultsView {
     }
 
     fn render_final(
-        &self,
+        self: &std::rc::Rc<Self>,
         epoch: u64,
         hits: Vec<Hit>,
         top_hit: Option<DocId>,
@@ -2349,10 +2250,6 @@ impl SearchResultsView {
         }
         // R9: associate each hit with its ranking
         // explanation for the Get Info popover.
-        // Index-aligned only on a genuine Final;
-        // the buffered-Initial fallback below has
-        // no explanations, and the map is simply
-        // replaced empty then.
         let explanation_map: std::collections::HashMap<String, String> =
             if explanations.len() == hits.len() {
                 hits.iter()
@@ -2363,14 +2260,37 @@ impl SearchResultsView {
                 std::collections::HashMap::new()
             };
         crate::factory::cache_explanations(explanation_map);
-        let mut all_hits = hits;
-        let visit = self.visits.finish(epoch, &mut all_hits);
-        if visit.is_none() && all_hits.is_empty() {
-            all_hits = self.pending_hits.take();
-        }
-        let only_new = visit.as_ref().is_some_and(|v| v.only_new);
+        let mut hits = hits;
+        let saved = self.visits.pending(epoch);
+        // An empty final result supersedes provisional hits too. Transport
+        // failures arrive separately and cannot be mistaken for zero hits.
         self.pending_hits.borrow_mut().clear();
+        self.visits.remember(epoch, &hits);
+        if saved {
+            let view = self.clone();
+            glib::spawn_future_local(async move {
+                if view.session_epoch.load(Ordering::SeqCst) != epoch {
+                    return;
+                }
+                let visit = view.visits.finish(epoch, &mut hits).await;
+                if view.session_epoch.load(Ordering::SeqCst) == epoch {
+                    view.present_results(epoch, hits, top_hit, claimed, visit);
+                }
+            });
+        } else {
+            self.present_results(epoch, hits, top_hit, claimed, None);
+        }
+    }
 
+    fn present_results(
+        &self,
+        epoch: u64,
+        all_hits: Vec<Hit>,
+        top_hit: Option<DocId>,
+        claimed: bool,
+        visit: Option<crate::saved_searches::VisitSummary>,
+    ) {
+        let only_new = visit.as_ref().is_some_and(|v| v.only_new);
         let prior_selected = self.selected_doc_id();
         let mut plan = compute_render_plan(&all_hits, top_hit.as_ref());
         if !claimed && !only_new {
@@ -2382,7 +2302,8 @@ impl SearchResultsView {
             .map(|h| h.id.0.clone());
 
         update_results(&self.model, &self.selection, &plan.hits, top_hit_doc_id);
-        self.searching_indicator.set(false);
+        let open_first = self.controller.activation.finish(epoch);
+        self.controller.enable_results();
 
         self.filter.changed(gtk::FilterChange::Different);
 
@@ -2403,10 +2324,28 @@ impl SearchResultsView {
         self.chips_container.set_visible(true);
         self.scrolled.set_visible(true);
         self.scrolled.set_vexpand(false);
+        if open_first
+            && self.controller.is_visible()
+            && !claimed
+            && let Some(hit) = self
+                .selection
+                .item(0)
+                .and_downcast::<gtk::StringObject>()
+                .and_then(|id| crate::factory::cached_hit_by_id(id.string().as_str()))
+                .filter(can_open_on_final)
+        {
+            crate::actions::activate_hit(
+                &hit,
+                crate::actions::Activation::Primary,
+                &self.controller.entry,
+                &self.status,
+            );
+            return;
+        }
         if let Some(visit) = visit {
             self.present_visit(epoch, visit, plan.hits);
         } else {
-            self.status.show_hints(&self.results_hint_line);
+            self.status.show_result_hints();
         }
     }
 
@@ -2468,24 +2407,9 @@ impl SearchResultsView {
         let layout = (!claimed)
             .then(|| crate::layout_retry::alternative(&q))
             .flatten();
-        if !claimed && (category.is_none() || layout.is_some()) {
-            let web_hit = crate::factory::synthetic_web_search_hit(&q, &self.web_engine_url);
-            let mut alternatives = Vec::new();
-            if let Some(text) = layout {
-                let mut retry = web_hit.clone();
-                retry.id = lixun_core::DocId(format!("gui-layout:{text}"));
-                retry.title = text.clone();
-                retry.subtitle = "Search using the other keyboard layout".into();
-                retry.icon_name = Some("input-keyboard-symbolic".into());
-                retry.kind_label = None;
-                retry.category = category.unwrap_or(retry.category);
-                retry.action = lixun_core::Action::ReplaceQuery { q: text };
-                alternatives.push(retry);
-            }
-            if category.is_none() {
-                alternatives.push(web_hit);
-            }
-            update_results(&self.model, &self.selection, &alternatives, None);
+        if let Some(text) = layout {
+            let retry = crate::factory::layout_retry_hit(text, category);
+            update_results(&self.model, &self.selection, &[retry], None);
             self.filter.changed(gtk::FilterChange::Different);
             if self.selection.n_items() > 0 {
                 self.selection.set_selected(0);
@@ -2555,6 +2479,8 @@ fn semantic_down_note(semantic: &Option<(bool, String, bool)>) -> Option<String>
     }
 }
 
+type PendingEmptyStatus = std::rc::Rc<std::cell::RefCell<Option<(u64, String)>>>;
+
 /// Decide the status-bar presentation for a genuine zero-hit Final.
 ///
 /// During the minutes-long first index (and any full reindex) the
@@ -2571,14 +2497,14 @@ fn present_zero_hit_status(
     status: &std::rc::Rc<StatusBar>,
     session_epoch: &Arc<AtomicU64>,
     cache: &std::rc::Rc<std::cell::RefCell<Option<IndexStatusSnapshot>>>,
-    fetch_inflight: &std::rc::Rc<std::cell::Cell<bool>>,
+    fetch_inflight: &PendingEmptyStatus,
     semantic_ui: &SemanticUiState,
     category_label: Option<&'static str>,
 ) {
     // Claimed queries (shell `>`, calculator `=`) are answered by
     // their plugin, not the index — a reindex is irrelevant to them.
     if claimed {
-        status.show_empty(q);
+        status.show_empty();
         return;
     }
 
@@ -2586,7 +2512,7 @@ fn present_zero_hit_status(
     // void is explained. The indexing/semantic upgrades below are
     // skipped — the constraint, not index freshness, is the headline.
     if let Some(label) = category_label {
-        status.show_empty_filtered(label, q);
+        status.show_empty_filtered(label);
         return;
     }
 
@@ -2595,52 +2521,58 @@ fn present_zero_hit_status(
         .borrow()
         .as_ref()
         .and_then(|(at, st)| (at.elapsed() < INDEX_STATUS_TTL).then_some(st.clone()));
-    match cached {
-        Some(Some(st)) if st.reindex_in_progress => status.show_indexing(st.indexed_docs),
-        Some(st) => {
-            // Definitive empty state; append the semantic-degraded
-            // note when the worker is configured but down (F6).
-            let note = st.as_ref().and_then(|s| semantic_down_note(&s.semantic));
-            status.show_empty_with_note(q, note.as_deref());
+    if let Some(st) = cached {
+        show_empty_status(status, q, st.as_ref());
+        return;
+    }
+
+    // Show the empty state immediately; upgrade to the
+    // indexing state (or annotate semantic degradation) when
+    // the daemon replies and the session hasn't moved on.
+    status.show_empty();
+    if fetch_inflight
+        .replace(Some((epoch, q.to_owned())))
+        .is_some()
+    {
+        return;
+    }
+    let (tx, rx) = async_channel::bounded::<Option<crate::ipc::DaemonStatusSnapshot>>(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(crate::ipc::request_daemon_status());
+    });
+    let cache = std::rc::Rc::clone(cache);
+    let fetch_inflight = std::rc::Rc::clone(fetch_inflight);
+    let status = std::rc::Rc::clone(status);
+    let session_epoch = Arc::clone(session_epoch);
+    let semantic_ui = std::rc::Rc::clone(semantic_ui);
+    glib::spawn_future_local(async move {
+        let st = rx.recv().await.ok().flatten();
+        let Some((epoch, q)) = fetch_inflight.take() else {
+            return;
+        };
+        *cache.borrow_mut() = Some((Instant::now(), st.clone()));
+        if let Some(st) = &st {
+            // Keep the settings menu's semantic label fresh.
+            *semantic_ui.borrow_mut() = st.semantic.clone();
         }
-        None => {
-            // Show the empty state immediately; upgrade to the
-            // indexing state (or annotate semantic degradation) when
-            // the daemon replies and the session hasn't moved on.
-            status.show_empty(q);
-            if fetch_inflight.get() {
-                return;
-            }
-            fetch_inflight.set(true);
-            let (tx, rx) = async_channel::bounded::<Option<crate::ipc::DaemonStatusSnapshot>>(1);
-            std::thread::spawn(move || {
-                let _ = tx.send_blocking(crate::ipc::request_daemon_status());
-            });
-            let cache = std::rc::Rc::clone(cache);
-            let fetch_inflight = std::rc::Rc::clone(fetch_inflight);
-            let status = std::rc::Rc::clone(status);
-            let session_epoch = Arc::clone(session_epoch);
-            let semantic_ui = std::rc::Rc::clone(semantic_ui);
-            let q = q.to_string();
-            glib::spawn_future_local(async move {
-                let st = rx.recv().await.ok().flatten();
-                fetch_inflight.set(false);
-                *cache.borrow_mut() = Some((Instant::now(), st.clone()));
-                if let Some(st) = &st {
-                    // Keep the settings menu's semantic label fresh.
-                    *semantic_ui.borrow_mut() = st.semantic.clone();
-                }
-                if epoch != session_epoch.load(Ordering::SeqCst) {
-                    return;
-                }
-                if let Some(st) = st {
-                    if st.reindex_in_progress {
-                        status.show_indexing(st.indexed_docs);
-                    } else if let Some(note) = semantic_down_note(&st.semantic) {
-                        status.show_empty_with_note(&q, Some(&note));
-                    }
-                }
-            });
+        if epoch != session_epoch.load(Ordering::SeqCst) {
+            return;
+        }
+        show_empty_status(&status, &q, st.as_ref());
+    });
+}
+
+fn show_empty_status(
+    status: &StatusBar,
+    q: &str,
+    snapshot: Option<&crate::ipc::DaemonStatusSnapshot>,
+) {
+    match snapshot {
+        Some(st) if st.reindex_in_progress => status.show_indexing(st.indexed_docs),
+        _ => {
+            // Append the semantic-degraded note when the worker is configured but down.
+            let note = snapshot.and_then(|s| semantic_down_note(&s.semantic));
+            status.show_empty_with_note(Some(q), note.as_deref());
         }
     }
 }
@@ -2657,9 +2589,8 @@ fn install_entry_handler(
     last_query: std::rc::Rc<std::cell::RefCell<String>>,
     pending_debounce: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>>,
     session_epoch: Arc<AtomicU64>,
-    is_restoring: std::rc::Rc<std::cell::Cell<bool>>,
     user_selected_override: std::rc::Rc<std::cell::Cell<bool>>,
-    _searching_indicator: std::rc::Rc<std::cell::Cell<bool>>,
+    controller: std::rc::Rc<LauncherController>,
     loading_timer: std::rc::Rc<std::cell::RefCell<Option<glib::SourceId>>>,
     claimed_prefixes: std::rc::Rc<Vec<String>>,
     max_results: u32,
@@ -2672,10 +2603,6 @@ fn install_entry_handler(
     entry.connect_changed(move |e| {
         // K9: any text change ends history-list modality.
         history_mode.set(false);
-        if is_restoring.get() {
-            tracing::debug!("gui: entry changed but is_restoring=true, skipping");
-            return;
-        }
         let text = e.text().to_string();
 
         if let Some(id) = pending_debounce.borrow_mut().take() {
@@ -2717,23 +2644,16 @@ fn install_entry_handler(
             if let Some(id) = loading_timer.borrow_mut().take() {
                 id.remove();
             }
+            controller.activation.mark_current();
+            controller.enable_results();
             last_query.borrow_mut().clear();
             clear_cached_hits();
             // Stale IPC events with epoch < session_epoch are dropped
             // by install_response_handler (push-based, no shared
             // mutex to drain).
 
-            // Disable autoselect around the bulk clear so
-            // SingleSelection's interpolation formula
-            // (gtksingleselection.c:253-296) does not drift the
-            // selected index toward the end of the list on every
-            // per-row items-changed emission. Re-enable after the
-            // clear and pin selection to INVALID explicitly.
             selection.set_autoselect(false);
-            let n = model.n_items();
-            for _ in 0..n {
-                model.remove(0);
-            }
+            model.splice(0, model.n_items(), &[]);
             selection.set_selected(gtk::INVALID_LIST_POSITION);
             selection.set_autoselect(true);
             user_selected_override.set(false);
@@ -2767,7 +2687,8 @@ fn install_entry_handler(
         // Also drain the shared response slots so the poller does
         // not pick up stale leftovers between the bump and the
         // next chunk arrival.
-        session_epoch.fetch_add(1, Ordering::SeqCst);
+        let epoch = session_epoch.fetch_add(1, Ordering::SeqCst) + 1;
+        controller.begin_search(epoch);
         // Stale IPC events with epoch < session_epoch are dropped
         // by install_response_handler (push-based, no shared
         // mutex to drain).
@@ -2872,10 +2793,6 @@ impl CategoryChips {
         if let Some(btn) = self.buttons.get(index) {
             btn.set_active(true);
         }
-    }
-
-    pub(crate) fn active_index(&self) -> Option<usize> {
-        self.buttons.iter().position(|b| b.is_active())
     }
 }
 
@@ -3124,8 +3041,12 @@ fn fetch_startup_status(semantic_ui: SemanticUiState, status_for_startup: std::r
     });
 }
 
-fn install_rotating_hints(entry: &gtk::Entry, claimed_prefixes: &[String]) {
-    let hints = build_placeholder_hints(claimed_prefixes);
+fn install_rotating_hints(
+    entry: &gtk::Entry,
+    claimed_prefixes: &[String],
+    keys: &lixun_config::Keybindings,
+) {
+    let hints = build_placeholder_hints(claimed_prefixes, keys);
     let entry_for_hints = entry.clone();
     let idx = std::rc::Rc::new(std::cell::Cell::new(0usize));
     glib::timeout_add_seconds_local(4, move || {
@@ -3161,7 +3082,7 @@ fn announce_selection(selection: &gtk::SingleSelection, list_view: &gtk::ListVie
         let id = glib::timeout_add_local_once(Duration::from_millis(150), move || {
             *slot.borrow_mut() = None;
             crate::factory::with_cached_hits(|hits| {
-                if let Some(hit) = hits.iter().find(|h| h.id.0 == doc_id) {
+                if let Some(hit) = hits.get(&doc_id) {
                     gtk::prelude::AccessibleExt::announce(
                         &list_view,
                         &hit.title,
@@ -3199,12 +3120,12 @@ fn follow_preview_selection(
         let window_inner = window_for_sel.clone();
         let id = glib::timeout_add_local_once(Duration::from_millis(50), move || {
             *controller_inner.preview_debounce.borrow_mut() = None;
-            if !controller_inner.preview_mode_active() {
+            if !controller_inner.preview_mode_active() || !controller_inner.rows_current() {
                 return;
             }
             let monitor = crate::ipc::current_monitor_connector(&window_inner);
             crate::factory::with_cached_hits(|hits| {
-                if let Some(hit) = hits.iter().find(|h| h.id.0 == doc_id) {
+                if let Some(hit) = hits.get(&doc_id) {
                     crate::ipc::send_preview_request(
                         hit,
                         monitor.clone(),
@@ -3222,10 +3143,30 @@ fn follow_preview_selection(
     });
 }
 
+fn toggle_semantic(doc: &mut toml_edit::DocumentMut) -> Result<()> {
+    use toml_edit::{Formatted, Item, Table, Value};
+    let section = doc
+        .entry("semantic")
+        .or_insert_with(|| Item::Table(Table::new()));
+    let table = section
+        .as_table_like_mut()
+        .ok_or_else(|| anyhow::anyhow!("Expected [semantic] to be a table"))?;
+    if let Some(item) = table.get_mut("enabled") {
+        let Some(Value::Boolean(old)) = item.as_value_mut() else {
+            anyhow::bail!("Expected semantic.enabled to be true or false");
+        };
+        let mut new = Formatted::new(!*old.value());
+        *new.decor_mut() = old.decor().clone();
+        *old = new;
+    } else {
+        table.insert("enabled", toml_edit::value(true));
+    }
+    Ok(())
+}
+
 fn install_settings_actions(
     app: &gtk::Application,
     status_bar: &std::rc::Rc<StatusBar>,
-    semantic_current: bool,
     ocr_current: bool,
 ) {
     let relaunch_action = gio::SimpleAction::new("relaunch", None);
@@ -3242,12 +3183,9 @@ fn install_settings_actions(
         let Some(mut doc) = load_config_document(&status_for_semantic) else {
             return;
         };
-        if semantic_current {
-            doc.remove("semantic");
-        } else {
-            let mut table = toml_edit::Table::new();
-            table.insert("enabled", toml_edit::value(true));
-            doc.insert("semantic", toml_edit::Item::Table(table));
+        if let Err(e) = toggle_semantic(&mut doc) {
+            status_for_semantic.show_error(&e.to_string());
+            return;
         }
         if !write_config_document(&doc, &status_for_semantic) {
             return;
@@ -3350,31 +3288,12 @@ fn install_focus_controller(
     window.add_controller(focus_ctrl);
 }
 
-fn install_show_more_action(
-    app: &gtk::Application,
-    entry_for_more: gtk::Entry,
-    ipc_for_more: IpcClient,
-    epoch_for_more: Arc<AtomicU64>,
-    category_for_more: CategoryFilter,
-    limit_for_more: std::rc::Rc<std::cell::Cell<u32>>,
-    max_results: u32,
-) {
+fn install_show_more_action(app: &gtk::Application, controller: std::rc::Rc<LauncherController>) {
     let more_action = gio::SimpleAction::new("show-more-results", None);
     more_action.connect_activate(move |_, _| {
-        let q = entry_for_more.text().to_string();
-        if q.is_empty() {
-            return;
+        if controller.rows_current() && !controller.entry.text().is_empty() {
+            controller.repeat_search(controller.max_results.saturating_mul(4).min(1000));
         }
-        let next_limit = max_results.saturating_mul(4).min(1000);
-        limit_for_more.set(next_limit);
-        let epoch = epoch_for_more.load(Ordering::SeqCst);
-        tracing::info!(
-            "gui: show-more-results → re-issuing query with limit={}",
-            next_limit
-        );
-        let _ = ipc_for_more
-            .request_tx
-            .send((q, next_limit, epoch, category_for_more.get()));
     });
     app.add_action(&more_action);
 }
@@ -3449,6 +3368,76 @@ mod tests {
     }
 
     #[test]
+    fn controls_remain_visible_in_every_category() {
+        let mut rows = crate::factory::synthetic_history_hits(&["example".into()]);
+        rows.push(crate::factory::synthetic_more_results_hit("example", 4));
+        rows.push(crate::factory::layout_retry_hit("example".into(), None));
+        let ids: Vec<_> = rows.iter().map(|h| h.id.0.clone()).collect();
+        rows.push(mk_hit("local", "Example"));
+        crate::factory::cache_hits(rows);
+        for category in [
+            Category::File,
+            Category::Mail,
+            Category::Attachment,
+            Category::App,
+        ] {
+            assert!(ids.iter().all(|id| category_matches(id, category)));
+            assert_eq!(
+                category_matches("local", category),
+                category == Category::App
+            );
+        }
+        clear_cached_hits();
+    }
+
+    #[test]
+    fn hints_follow_focus_bindings_and_the_selected_hit() {
+        crate::test_gtk::run_gtk(|| {
+            let keys = lixun_config::Config::default().keybindings;
+            let mut hit = mk_hit("item", "Sample");
+            let entry = gtk::Entry::new().upcast::<gtk::Widget>();
+            let list = gtk::ListView::builder().build().upcast::<gtk::Widget>();
+            for (focus, binding) in [(&entry, &keys.quick_look_alt), (&list, &keys.quick_look)] {
+                let hints = result_hints(&keys, Some(focus), Some(&hit));
+                assert!(hints.contains(&format!("{} Preview", accel_display(binding))));
+                assert!(hints.contains("F1 Shortcuts"));
+                assert!(!hints.contains(&accel_display(&keys.secondary_action)));
+            }
+            hit.secondary_action = Some(Box::new(Action::ReplaceQuery { q: "sample".into() }));
+            hit.row_menu.items.push(lixun_core::RowMenuItem {
+                label: "Continue editing".into(),
+                verb: lixun_core::RowMenuVerb::Secondary,
+                visibility: Default::default(),
+            });
+            assert!(result_hints(&keys, Some(&entry), Some(&hit)).contains("Continue editing"));
+            let chip = gtk::ToggleButton::new();
+            assert_eq!(
+                result_hints(&keys, Some(chip.upcast_ref()), Some(&hit)),
+                "F1 Shortcuts"
+            );
+        });
+    }
+
+    #[test]
+    fn toggling_semantic_preserves_models_and_comments() {
+        for raw in [
+            "[semantic] # models\ntext_model = 'custom'\n# preference\nenabled  =  false # keep\nimage_model = 'custom-image'\n",
+            "semantic = { enabled = false, text_model = 'custom' } # inline\n",
+            "semantic.enabled = false # dotted\nsemantic.text_model = 'custom'\n",
+        ] {
+            let mut doc = raw.parse::<toml_edit::DocumentMut>().unwrap();
+            super::toggle_semantic(&mut doc).unwrap();
+            assert_eq!(doc.to_string(), raw.replace("false", "true"));
+            super::toggle_semantic(&mut doc).unwrap();
+            assert_eq!(doc.to_string(), raw);
+        }
+        let mut doc = "[semantic]\ntext_model = 'custom'\n".parse().unwrap();
+        super::toggle_semantic(&mut doc).unwrap();
+        assert_eq!(doc["semantic"]["enabled"].as_bool(), Some(true));
+        assert_eq!(doc["semantic"]["text_model"].as_str(), Some("custom"));
+    }
+
+    #[test]
     fn response_routing_renders_hero() {
         let hits = vec![
             mk_hit("app:editor-a", "Editor A"),
@@ -3472,6 +3461,97 @@ mod tests {
         assert_eq!(plan.hits.len(), 2);
         assert_eq!(plan.hits[0].id.0, "app:a");
         assert_eq!(plan.hits[1].id.0, "app:b");
+    }
+
+    #[test]
+    fn fast_enter_waits_for_its_final_once() {
+        let activation = ResultActivation::default();
+        activation.begin(1);
+        activation.defer_primary();
+        activation.defer_primary();
+        activation.present_initial(1);
+        assert!(!activation.current());
+        assert!(activation.finish(1));
+        assert!(activation.current());
+        assert!(!activation.finish(1));
+    }
+
+    #[test]
+    fn changes_dismissal_and_failure_cancel_fast_enter() {
+        let activation = ResultActivation::default();
+        activation.begin(1);
+        activation.defer_primary();
+        activation.begin(2);
+        assert!(!activation.finish(1));
+        assert!(!activation.current());
+        assert!(!activation.finish(2));
+
+        activation.begin(3);
+        activation.defer_primary();
+        activation.cancel_deferred();
+        assert!(!activation.finish(3));
+
+        activation.begin(4);
+        activation.defer_primary();
+        activation.invalidate();
+        activation.defer_primary();
+        assert!(!activation.finish(4));
+        assert!(!activation.current());
+    }
+
+    #[test]
+    fn hiding_preserves_results_and_pending_final_but_cancels_launch() {
+        let epoch = AtomicU64::new(5);
+        let activation = ResultActivation::default();
+        activation.begin(5);
+        activation.present_initial(5);
+        activation.on_hide(&epoch, false);
+        assert_eq!(epoch.load(Ordering::SeqCst), 5);
+        assert!(activation.current());
+        assert!(!activation.finish(5));
+        activation.on_hide(&epoch, false);
+        assert_eq!(epoch.load(Ordering::SeqCst), 5);
+        activation.begin(5);
+        activation.defer_primary();
+        activation.on_hide(&epoch, false);
+        assert!(!activation.finish(5));
+        activation.on_hide(&epoch, true);
+        assert_eq!(epoch.load(Ordering::SeqCst), 6);
+    }
+
+    #[test]
+    fn provisional_results_can_be_activated_explicitly() {
+        let activation = ResultActivation::default();
+        activation.begin(1);
+        activation.present_initial(1);
+        assert!(activation.current());
+        assert!(!activation.finish(1));
+    }
+
+    #[test]
+    fn deferred_enter_only_opens_local_results() {
+        let mut hit = mk_hit("local", "Sample");
+        hit.action = Action::OpenFile {
+            path: "sample.txt".into(),
+        };
+        assert!(can_open_on_final(&hit));
+        for action in [
+            Action::ReplaceQuery { q: "sample".into() },
+            Action::OpenUri {
+                uri: "https://example.org".into(),
+            },
+            Action::Exec {
+                cmdline: vec!["example".into()],
+                working_dir: None,
+                terminal: false,
+            },
+        ] {
+            hit.action = action;
+            assert!(!can_open_on_final(&hit));
+        }
+        assert!(!can_open_on_final(
+            &crate::factory::synthetic_more_results_hit("sample", 80)
+        ));
     }
 
     #[test]

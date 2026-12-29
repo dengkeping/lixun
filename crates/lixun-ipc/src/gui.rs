@@ -47,9 +47,8 @@ pub enum GuiCommand {
     /// Space inside the preview window). Without this, the launcher
     /// stays stuck in preview mode: arrow-key scrub would keep
     /// re-spawning preview windows, because `preview_mode_active`
-    /// would never flip back to false. Must arrive *after* `Show`
-    /// in the Closed handler so the launcher is already visible
-    /// when focus is grabbed.
+    /// would never flip back to false. On dismissal this arrives before
+    /// `Show` so any temporary anchors are restored before the first frame.
     ///
     /// `activation_token` is the xdg-activation token relayed from
     /// `PreviewEvent::Closed`; the launcher consumes it to activate
@@ -88,11 +87,21 @@ pub enum GuiResponse {
 /// Socket path for GUI-side IPC. Symmetric with `socket_path()` in the
 /// daemon schema — sits next to `lixun.sock` in `$XDG_RUNTIME_DIR`.
 pub fn gui_socket_path() -> PathBuf {
+    socket_for("lixun-gui")
+}
+
+/// Separate endpoint so a surviving launcher can keep its session while the
+/// daemon opens the configuration repair window.
+pub fn repair_socket_path() -> PathBuf {
+    socket_for("lixun-config-repair")
+}
+
+fn socket_for(name: &str) -> PathBuf {
     if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-        return PathBuf::from(runtime_dir).join("lixun-gui.sock");
+        return PathBuf::from(runtime_dir).join(format!("{name}.sock"));
     }
     let uid = crate::get_uid_fallback();
-    PathBuf::from(format!("/tmp/lixun-gui-{}.sock", uid))
+    PathBuf::from(format!("/tmp/{name}-{uid}.sock"))
 }
 
 /// Encode `msg` into the daemon wire format and write the whole frame

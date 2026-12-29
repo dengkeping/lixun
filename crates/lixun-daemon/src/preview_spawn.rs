@@ -15,21 +15,16 @@
 //! - **Latest-wins backpressure.** No FIFO queue. While
 //!   `Starting`, the latest desired `(hit, monitor)` overwrites
 //!   any buffered prior one; once `Ready`, new commands go
-//!   straight through the unbounded mpsc to the socket. If the
+//!   straight through the bounded mpsc to the socket. If the
 //!   writer task is gone, the send fails and we treat the
 //!   process as dead.
 //! - **Epoch is daemon-authoritative.** A monotonic `u64`
 //!   counter, incremented per `dispatch`, tags every
 //!   `ShowOrUpdate` and lets preview-side async work cancel
 //!   stale widget mutations.
-//! - **`Closed`/EOF from preview means "user dismissed or
-//!   process gone".** Either way we dispatch `GuiCommand::Show`
-//!   so the launcher reappears (Spotlight cycle:
-//!   launcher → preview → back to launcher). Note: session
-//!   clearing on launcher Escape is handled by the launcher
-//!   itself via its `preview_mode_active` flag (Step 5) — the
-//!   daemon no longer infers "launched vs. dismissed" from a
-//!   child exit code.
+//! - The active preview session ends on dismissal, launch, or error.
+//!   On process loss, only an active session needs its launcher restored.
+//!   A dismissed warm process can exit on idle without affecting the GUI.
 //!
 //! AGENTS.md modularity: this file never names a concrete
 //! preview plugin. It speaks the abstract `PreviewCommand` /
@@ -54,21 +49,30 @@ use lixun_ipc::preview::{DaemonPreviewCodec, PreviewCommand, PreviewEvent, previ
 /// a fresh epoch that supersedes everything dropped.
 const PREVIEW_CMD_QUEUE_CAP: usize = 64;
 
-/// Non-blocking send toward the preview writer task. Returns `true`
-/// when the channel is closed (writer task gone) so callers run their
-/// existing dead-writer transition; a full queue only drops the
-/// command with a warning.
-fn send_or_drop(cmd_tx: &mpsc::Sender<PreviewCommand>, cmd: PreviewCommand) -> bool {
+#[derive(PartialEq)]
+enum QueueStatus {
+    Sent,
+    Full,
+    Closed,
+}
+
+fn enqueue(cmd_tx: &mpsc::Sender<PreviewCommand>, cmd: PreviewCommand) -> QueueStatus {
+    // Commands are serialized by the lifecycle mutex. Reserve the final
+    // slot for dismissal, so scrolling cannot strand an open preview.
+    if !matches!(cmd, PreviewCommand::Hide { .. }) && cmd_tx.capacity() <= 1 && !cmd_tx.is_closed()
+    {
+        return QueueStatus::Full;
+    }
     match cmd_tx.try_send(cmd) {
-        Ok(()) => false,
+        Ok(()) => QueueStatus::Sent,
         Err(mpsc::error::TrySendError::Full(_)) => {
             tracing::warn!(
                 "preview_spawn: command queue full ({} pending); dropping command — preview process stalled?",
                 PREVIEW_CMD_QUEUE_CAP
             );
-            false
+            QueueStatus::Full
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => QueueStatus::Closed,
     }
 }
 use tokio::net::UnixStream;
@@ -133,19 +137,21 @@ enum PreviewLifecycle {
         latest_parent_handle: Option<String>,
         /// Latest-wins buffer for the launcher's on-screen
         /// geometry (monitor connector + rect). Replayed as
-        /// `PreviewCommand::LauncherGeometry` after the buffered
-        /// `ShowOrUpdate` so the preview can compute overlap with
-        /// the launcher and request its hide on first paint.
+        /// `PreviewCommand::LauncherGeometry` before the buffered
+        /// `ShowOrUpdate` so the launcher bounds are available
+        /// as soon as the preview surface gets its first layout.
         latest_launcher_geometry: Option<LauncherGeometry>,
     },
     Ready {
         pid: u32,
         socket_path: PathBuf,
-        /// Unbounded mpsc into the writer task; `send` failure
+        /// Bounded mpsc into the writer task; a closed channel
         /// means the writer has exited and the process is
         /// effectively dead.
         cmd_tx: mpsc::Sender<PreviewCommand>,
-        last_used: tokio::time::Instant,
+        /// Last accepted show still awaiting a terminal event from the preview.
+        /// An idle warm process has no session to restore if it exits.
+        active_epoch: Option<u64>,
     },
 }
 
@@ -158,8 +164,8 @@ async fn preview_ready(
     // Promote Starting → Ready and drain
     // any buffered command in one atomic
     // state-lock region.
+    let mut s = state_arc.lock().await;
     let buffered = {
-        let mut s = state_arc.lock().await;
         // Only promote if this supervisor
         // still owns the current state; a
         // shutdown() race could have
@@ -206,7 +212,10 @@ async fn preview_ready(
             pid,
             socket_path: current_socket,
             cmd_tx: cmd_tx.clone(),
-            last_used: tokio::time::Instant::now(),
+            active_epoch: match &latest {
+                Some(PreviewCommand::ShowOrUpdate { epoch, .. }) => Some(*epoch),
+                _ => None,
+            },
         };
         (latest, parent, launcher_geom)
     };
@@ -217,19 +226,10 @@ async fn preview_ready(
     );
     let (buffered, parent_handle, launcher_geom) = buffered;
     if let Some(handle) = parent_handle
-        && send_or_drop(cmd_tx, PreviewCommand::SetParent { handle })
+        && enqueue(cmd_tx, PreviewCommand::SetParent { handle }) == QueueStatus::Closed
     {
         tracing::warn!(
             "preview_spawn: pid={} writer gone before buffered SetParent",
-            pid
-        );
-        return false;
-    }
-    if let Some(cmd) = buffered
-        && send_or_drop(cmd_tx, cmd)
-    {
-        tracing::warn!(
-            "preview_spawn: pid={} writer gone before buffered send",
             pid
         );
         return false;
@@ -244,7 +244,7 @@ async fn preview_ready(
             w,
             h
         );
-        if send_or_drop(
+        if enqueue(
             cmd_tx,
             PreviewCommand::LauncherGeometry {
                 monitor,
@@ -253,7 +253,8 @@ async fn preview_ready(
                 w,
                 h,
             },
-        ) {
+        ) == QueueStatus::Closed
+        {
             tracing::warn!(
                 "preview_spawn: pid={} writer gone before buffered LauncherGeometry",
                 pid
@@ -266,6 +267,15 @@ async fn preview_ready(
             pid
         );
     }
+    if let Some(cmd) = buffered
+        && enqueue(cmd_tx, cmd) == QueueStatus::Closed
+    {
+        tracing::warn!(
+            "preview_spawn: pid={} writer gone before buffered send",
+            pid
+        );
+        return false;
+    }
     true
 }
 
@@ -274,9 +284,25 @@ async fn handle_preview_event(
     pid: u32,
     state_arc: &Mutex<PreviewLifecycle>,
     gui_control: &Arc<GuiControl>,
-    epoch_arc: &AtomicU64,
     cmd_tx: &mpsc::Sender<PreviewCommand>,
 ) -> bool {
+    // A terminal event belongs to the latest accepted request. Ignore duplicate
+    // closes and old epochs so they cannot reveal a newer overlapping preview.
+    if let PreviewEvent::Closed { epoch, .. }
+    | PreviewEvent::Launched { epoch }
+    | PreviewEvent::Error { epoch, .. } = &event
+        && !state_arc.lock().await.finish_session(pid, *epoch)
+    {
+        return true;
+    }
+    if matches!(
+        event,
+        PreviewEvent::NavKey { .. } | PreviewEvent::SetLauncherVisible { .. }
+    ) && !matches!(&*state_arc.lock().await, PreviewLifecycle::Ready { pid: owner, active_epoch: Some(_), .. } if *owner == pid)
+    {
+        // A queued visibility change must not undo a launcher-initiated hide.
+        return true;
+    }
     match event {
         PreviewEvent::Ready { pid: preview_pid } => {
             return preview_ready(state_arc, cmd_tx, pid, preview_pid).await;
@@ -286,31 +312,7 @@ async fn handle_preview_event(
             activation_token,
         } => {
             tracing::debug!("preview_spawn: pid={} Closed epoch={}", pid, epoch);
-            // Preview hid itself (Escape/Space).
-            // Reveal launcher so the user can keep
-            // navigating. The warm process stays
-            // alive; we do NOT transition to Dead.
-            if let Err(e) = gui_control.dispatch(GuiCommand::Show).await {
-                tracing::warn!("preview_spawn: dispatch Show after Closed failed: {}", e);
-            }
-            // ExitPreviewMode MUST arrive after Show:
-            // it resets the launcher's preview_mode
-            // flag and grabs keyboard focus back to
-            // the search entry. The activation token the
-            // preview minted while it held the seat
-            // keyboard rides along so the launcher can
-            // reactivate its own surface (KWin does not
-            // hand the seat back to a layer surface on
-            // its own).
-            if let Err(e) = gui_control
-                .dispatch(GuiCommand::ExitPreviewMode { activation_token })
-                .await
-            {
-                tracing::warn!(
-                    "preview_spawn: dispatch ExitPreviewMode after Closed failed: {}",
-                    e
-                );
-            }
+            restore_launcher(gui_control, activation_token).await;
         }
         PreviewEvent::Launched { epoch } => {
             tracing::debug!("preview_spawn: pid={} Launched epoch={}", pid, epoch);
@@ -342,25 +344,7 @@ async fn handle_preview_event(
                 epoch,
                 msg
             );
-            // A failed build for the CURRENT epoch leaves
-            // the launcher wedged in phantom preview mode:
-            // nothing appeared, yet `preview_mode_active`
-            // stays set and the first Escape is eaten (P2).
-            // Restore the launcher's state; stale-epoch
-            // errors (user already scrubbed on) are
-            // log-only, the newer dispatch owns the UI.
-            if epoch == epoch_arc.load(Ordering::Relaxed)
-                && let Err(e) = gui_control
-                    .dispatch(GuiCommand::ExitPreviewMode {
-                        activation_token: None,
-                    })
-                    .await
-            {
-                tracing::warn!(
-                    "preview_spawn: dispatch ExitPreviewMode after Error failed: {}",
-                    e
-                );
-            }
+            restore_launcher(gui_control, None).await;
         }
         PreviewEvent::ParentLost => {
             tracing::debug!(
@@ -417,6 +401,41 @@ async fn handle_preview_event(
 }
 
 impl PreviewLifecycle {
+    fn finish_session(&mut self, pid: u32, epoch: u64) -> bool {
+        if let Self::Ready {
+            pid: owner,
+            active_epoch,
+            ..
+        } = self
+            && *owner == pid
+            && *active_epoch == Some(epoch)
+        {
+            *active_epoch = None;
+            return true;
+        }
+        false
+    }
+
+    /// Clear this process's state and report whether a live preview needs
+    /// its launcher restored. Normal idle exit and stale supervisors do not.
+    fn process_exited(&mut self, pid: u32) -> bool {
+        let restore = match self {
+            Self::Starting {
+                pid: owner,
+                latest_desired,
+                ..
+            } if *owner == pid => latest_desired.is_some(),
+            Self::Ready {
+                pid: owner,
+                active_epoch,
+                ..
+            } if *owner == pid => active_epoch.is_some(),
+            _ => return false,
+        };
+        *self = Self::Dead;
+        restore
+    }
+
     fn pid(&self) -> Option<u32> {
         match self {
             PreviewLifecycle::Dead => None,
@@ -441,9 +460,8 @@ pub struct PreviewSpawner {
     /// to preview as `PreviewCommand::ShowOrUpdate { epoch }`.
     /// Daemon-authoritative: every mutation path must generate a
     /// fresh epoch so preview-side debouncing can reliably drop
-    /// stale async work. `Arc` so the supervisor task can compare
-    /// a `PreviewEvent::Error` epoch against the current one.
-    epoch: Arc<AtomicU64>,
+    /// stale async work.
+    epoch: AtomicU64,
     /// Nonce mixer used to pick unique socket paths across
     /// consecutive cold starts. `preview_socket_path` takes a
     /// `u32` tag; we combine daemon pid, a per-spawn counter,
@@ -461,7 +479,7 @@ impl PreviewSpawner {
         Self {
             state: Arc::new(Mutex::new(PreviewLifecycle::default())),
             gui_control,
-            epoch: Arc::new(AtomicU64::new(0)),
+            epoch: AtomicU64::new(0),
             spawn_counter: AtomicU64::new(0),
             cached_launcher_geometry: Arc::new(Mutex::new(None)),
         }
@@ -485,6 +503,7 @@ impl PreviewSpawner {
         monitor: Option<String>,
         fragment: Option<lixun_core::fragment::TextFragment>,
     ) -> anyhow::Result<()> {
+        let mut state = self.state.lock().await;
         let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let cmd = PreviewCommand::ShowOrUpdate {
             epoch,
@@ -492,7 +511,6 @@ impl PreviewSpawner {
             monitor,
             fragment,
         };
-        let mut state = self.state.lock().await;
 
         match &mut *state {
             PreviewLifecycle::Dead => {
@@ -525,28 +543,20 @@ impl PreviewSpawner {
                 Ok(())
             }
             PreviewLifecycle::Ready {
-                cmd_tx, last_used, ..
-            } => {
-                if send_or_drop(cmd_tx, cmd) {
-                    // Writer task gone — process effectively
-                    // dead. Transition and cold-start anew by
-                    // recursing once. We can't await recursive
-                    // calls while holding the lock, so drop it
-                    // first.
-                    tracing::warn!("preview_spawn: writer channel closed, transitioning to Dead");
+                cmd_tx,
+                active_epoch,
+                ..
+            } => match enqueue(cmd_tx, cmd) {
+                QueueStatus::Sent => {
+                    *active_epoch = Some(epoch);
+                    Ok(())
+                }
+                QueueStatus::Full => Ok(()),
+                QueueStatus::Closed => {
                     *state = PreviewLifecycle::Dead;
-                    drop(state);
-                    // Re-extract the hit and monitor is tricky
-                    // after the send consumed them; we let the
-                    // caller retry by surfacing an error. This
-                    // is expected to be vanishingly rare (only
-                    // on a race with the supervisor tearing
-                    // down).
                     anyhow::bail!("preview writer channel closed, retry next dispatch");
                 }
-                *last_used = tokio::time::Instant::now();
-                Ok(())
-            }
+            },
         }
     }
 
@@ -568,8 +578,8 @@ impl PreviewSpawner {
     /// source of truth for UI state, this method only adjusts the
     /// warm process.
     pub async fn hide(&self) -> anyhow::Result<()> {
-        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
         let mut state = self.state.lock().await;
+        let epoch = self.epoch.fetch_add(1, Ordering::Relaxed) + 1;
 
         match &mut *state {
             PreviewLifecycle::Dead => Ok(()),
@@ -584,13 +594,18 @@ impl PreviewSpawner {
                 *latest_desired = None;
                 Ok(())
             }
-            PreviewLifecycle::Ready { cmd_tx, .. } => {
-                let cmd = PreviewCommand::Hide { epoch };
-                if send_or_drop(cmd_tx, cmd) {
-                    tracing::warn!(
-                        "preview_spawn: writer channel closed during hide, transitioning to Dead"
-                    );
+            PreviewLifecycle::Ready {
+                cmd_tx,
+                active_epoch,
+                ..
+            } => {
+                // The launcher has already decided whether to stay visible.
+                // Ignore the acknowledgement and any late close from the
+                // previous selection, even if the preview exits before ack.
+                *active_epoch = None;
+                if enqueue(cmd_tx, PreviewCommand::Hide { epoch }) == QueueStatus::Closed {
                     *state = PreviewLifecycle::Dead;
+                    tracing::warn!("preview_spawn: writer channel closed during hide");
                 }
                 Ok(())
             }
@@ -615,7 +630,7 @@ impl PreviewSpawner {
                 direction,
                 pages,
             };
-            if send_or_drop(cmd_tx, cmd) {
+            if enqueue(cmd_tx, cmd) == QueueStatus::Closed {
                 tracing::warn!("preview_spawn: writer channel closed during scroll");
                 *state = PreviewLifecycle::Dead;
             }
@@ -641,7 +656,7 @@ impl PreviewSpawner {
                 *latest_parent_handle = Some(handle);
             }
             PreviewLifecycle::Ready { cmd_tx, .. } => {
-                if send_or_drop(cmd_tx, PreviewCommand::SetParent { handle }) {
+                if enqueue(cmd_tx, PreviewCommand::SetParent { handle }) == QueueStatus::Closed {
                     tracing::warn!("preview_spawn: writer channel closed during set_parent");
                     *state = PreviewLifecycle::Dead;
                 }
@@ -662,7 +677,7 @@ impl PreviewSpawner {
                 *latest_parent_handle = None;
             }
             PreviewLifecycle::Ready { cmd_tx, .. } => {
-                if send_or_drop(cmd_tx, PreviewCommand::ClearParent) {
+                if enqueue(cmd_tx, PreviewCommand::ClearParent) == QueueStatus::Closed {
                     tracing::warn!("preview_spawn: writer channel closed during clear_parent");
                     *state = PreviewLifecycle::Dead;
                 }
@@ -689,7 +704,7 @@ impl PreviewSpawner {
             }
             PreviewLifecycle::Ready { cmd_tx, .. } => {
                 tracing::debug!("preview_spawn: set_launcher_geometry sending to Ready preview");
-                if send_or_drop(
+                if enqueue(
                     cmd_tx,
                     PreviewCommand::LauncherGeometry {
                         monitor,
@@ -698,7 +713,8 @@ impl PreviewSpawner {
                         w,
                         h,
                     },
-                ) {
+                ) == QueueStatus::Closed
+                {
                     tracing::warn!(
                         "preview_spawn: writer channel closed during set_launcher_geometry"
                     );
@@ -819,7 +835,6 @@ impl PreviewSpawner {
     fn spawn_supervisor_task(&self, pid: u32, socket_path: PathBuf) {
         let state_arc = Arc::clone(&self.state);
         let gui_control = Arc::clone(&self.gui_control);
-        let epoch_arc = Arc::clone(&self.epoch);
         tokio::spawn(async move {
             // Stage 1: connect with backoff. Preview binds its
             // listener within ~tens of ms of process spawn; we
@@ -839,7 +854,7 @@ impl PreviewSpawner {
 
             // Stage 2: frame the stream and split into sink +
             // reader. Latest-wins semantics live in the writer
-            // queue: unbounded mpsc, writer task drains
+            // queue: bounded mpsc, writer task drains
             // sequentially, `dispatch` overwrites nothing (it
             // can't — mpsc is FIFO) but every new `dispatch`
             // carries a fresh epoch so preview-side epoch
@@ -873,20 +888,16 @@ impl PreviewSpawner {
                         break;
                     }
                 };
-                if !handle_preview_event(event, pid, &state_arc, &gui_control, &epoch_arc, &cmd_tx)
-                    .await
-                {
+                if !handle_preview_event(event, pid, &state_arc, &gui_control, &cmd_tx).await {
                     break;
                 }
             }
 
-            // Reader exited: EOF or decode error. Either way
-            // the preview is gone. Tear down the writer task
-            // by closing the mpsc, then reset state to Dead
-            // and reveal the launcher.
-            drop(cmd_tx);
-            let _ = writer_handle.await;
+            // Ready owns another sender, so the writer cannot end by dropping
+            // this task's sender alone. Tear it down without awaiting new input.
+            writer_handle.abort();
             reset_to_dead(&state_arc, pid, &socket_path, &gui_control).await;
+            let _ = writer_handle.await;
         });
     }
 }
@@ -914,30 +925,14 @@ async fn connect_with_backoff(path: &std::path::Path) -> anyhow::Result<UnixStre
     }
 }
 
-/// Reset the lifecycle to `Dead` and notify the launcher. Called
-/// on connect failure, reader EOF, or decode error. Idempotent:
-/// if `shutdown()` has already moved the state to Dead, we just
-/// log and still dispatch `Show` so the launcher reappears.
+/// Release the dead process and restore the launcher if its session was active.
 async fn reset_to_dead(
     state: &Arc<Mutex<PreviewLifecycle>>,
     pid: u32,
     socket_path: &std::path::Path,
     gui_control: &Arc<GuiControl>,
 ) {
-    {
-        let mut s = state.lock().await;
-        // Only clear if the state still refers to our pid; if
-        // a newer preview has already been cold-started we
-        // must leave it alone.
-        let owned_by_us = matches!(
-            &*s,
-            PreviewLifecycle::Starting { pid: p, .. } | PreviewLifecycle::Ready { pid: p, .. }
-                if *p == pid
-        );
-        if owned_by_us {
-            *s = PreviewLifecycle::Dead;
-        }
-    }
+    let restore = state.lock().await.process_exited(pid);
     // Best-effort SIGTERM on the pid — preview may already be
     // gone (which is why we got here), in which case libc::kill
     // returns ESRCH and we ignore it.
@@ -947,26 +942,22 @@ async fn reset_to_dead(
     // Unlink the per-process socket. Preview's own exit path
     // also does this; duplicate cleanup is harmless.
     let _ = tokio::fs::remove_file(socket_path).await;
-    if let Err(e) = gui_control.dispatch(GuiCommand::Show).await {
-        tracing::warn!(
-            "preview_spawn: dispatch Show after pid={} exit failed: {}",
-            pid,
-            e
-        );
+    if restore {
+        restore_launcher(gui_control, None).await;
     }
-    // Preview process died unexpectedly (crash, SIGKILL, etc.)
-    // — also leave preview mode so the launcher is usable again.
+}
+
+async fn restore_launcher(gui_control: &Arc<GuiControl>, activation_token: Option<String>) {
+    // Restore anchors while a soft-hidden launcher is still unmapped. The
+    // GUI acknowledges each command after applying it on the GTK thread.
     if let Err(e) = gui_control
-        .dispatch(GuiCommand::ExitPreviewMode {
-            activation_token: None,
-        })
+        .dispatch(GuiCommand::ExitPreviewMode { activation_token })
         .await
     {
-        tracing::warn!(
-            "preview_spawn: dispatch ExitPreviewMode after pid={} exit failed: {}",
-            pid,
-            e
-        );
+        tracing::warn!("preview_spawn: dispatch ExitPreviewMode failed: {}", e);
+    }
+    if let Err(e) = gui_control.dispatch(GuiCommand::Show).await {
+        tracing::warn!("preview_spawn: dispatch Show failed: {}", e);
     }
 }
 
@@ -1069,6 +1060,76 @@ mod tests {
             s.socket_path().unwrap().to_string_lossy(),
             "/tmp/lixun-preview-1234.sock"
         );
+    }
+
+    #[tokio::test]
+    async fn ready_sends_geometry_before_first_show() {
+        let state = Mutex::new(PreviewLifecycle::Starting {
+            pid: 1234,
+            socket_path: PathBuf::from("/tmp/lixun-preview-1234.sock"),
+            latest_desired: Some(PreviewCommand::ShowOrUpdate {
+                epoch: 1,
+                hit: Box::new(fake_hit()),
+                monitor: Some("eDP-1".into()),
+                fragment: None,
+            }),
+            latest_parent_handle: None,
+            latest_launcher_geometry: Some(("eDP-1".into(), 500, 100, 720, 400)),
+        });
+        let (tx, mut rx) = mpsc::channel(PREVIEW_CMD_QUEUE_CAP);
+        assert!(preview_ready(&state, &tx, 1234, 1234).await);
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PreviewCommand::LauncherGeometry { x: 500, .. }
+        ));
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            PreviewCommand::ShowOrUpdate { epoch: 1, .. }
+        ));
+    }
+
+    #[test]
+    fn warm_exit_restores_only_an_active_session_owned_by_that_process() {
+        let ready = || PreviewLifecycle::Ready {
+            pid: 12,
+            socket_path: PathBuf::new(),
+            cmd_tx: mpsc::channel(2).0,
+            active_epoch: Some(7),
+        };
+        let mut state = ready();
+        assert!(!state.process_exited(11));
+        assert!(!state.finish_session(12, 6));
+        assert!(state.finish_session(12, 7));
+        assert!(!state.finish_session(12, 7));
+        assert!(!state.process_exited(12));
+        assert!(matches!(state, PreviewLifecycle::Dead));
+
+        let mut state = ready();
+        assert!(state.process_exited(12));
+        assert!(matches!(state, PreviewLifecycle::Dead));
+    }
+
+    #[tokio::test]
+    async fn launcher_hide_does_not_restore_on_ack_or_process_exit() {
+        let spawner = PreviewSpawner::new(Arc::new(GuiControl::new()));
+        let (cmd_tx, mut rx) = mpsc::channel(2);
+        assert!(enqueue(&cmd_tx, PreviewCommand::Ping) == QueueStatus::Sent);
+        assert!(enqueue(&cmd_tx, PreviewCommand::Ping) == QueueStatus::Full);
+        *spawner.state.lock().await = PreviewLifecycle::Ready {
+            pid: 12,
+            socket_path: PathBuf::new(),
+            cmd_tx,
+            active_epoch: Some(7),
+        };
+        spawner.hide().await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(PreviewCommand::Ping)));
+        let Ok(PreviewCommand::Hide { epoch }) = rx.try_recv() else {
+            panic!("missing hide command");
+        };
+        let mut state = spawner.state.lock().await;
+        assert!(!state.finish_session(12, 7));
+        assert!(!state.finish_session(12, epoch));
+        assert!(!state.process_exited(12));
     }
 
     #[tokio::test]

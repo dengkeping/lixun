@@ -31,18 +31,18 @@ impl AppsSource {
         let mut dirs = Vec::new();
 
         if let Ok(xdd) = std::env::var("XDG_DATA_DIRS") {
-            for dir in xdd.split(':') {
+            for dir in xdd.split(':').filter(|dir| !dir.is_empty()) {
                 dirs.push(PathBuf::from(dir).join("applications"));
             }
         } else {
-            dirs.push(PathBuf::from("/usr/share/applications"));
             dirs.push(PathBuf::from("/usr/local/share/applications"));
+            dirs.push(PathBuf::from("/usr/share/applications"));
         }
 
         if let Ok(local) = std::env::var("XDG_DATA_HOME") {
-            dirs.push(PathBuf::from(local).join("applications"));
+            dirs.insert(0, PathBuf::from(local).join("applications"));
         } else if let Ok(home) = std::env::var("HOME") {
-            dirs.push(PathBuf::from(home).join(".local/share/applications"));
+            dirs.insert(0, PathBuf::from(home).join(".local/share/applications"));
         }
 
         Self { search_dirs: dirs }
@@ -59,6 +59,7 @@ impl AppsSource {
         let mut name = String::new();
         let mut exec: Vec<String> = Vec::new();
         let mut terminal = false;
+        let mut working_dir = None;
         let mut icon = None;
         let mut generic_name = None;
         let mut comment = None;
@@ -88,6 +89,13 @@ impl AppsSource {
                             .into_iter()
                             .filter(|tok| !tok.starts_with('%'))
                             .collect();
+                    }
+                    "Hidden" | "NoDisplay" if val.trim().eq_ignore_ascii_case("true") => {
+                        return None;
+                    }
+                    "Type" if val.trim() != "Application" => return None,
+                    "Path" if !val.trim().is_empty() => {
+                        working_dir = Some(PathBuf::from(val.trim()))
                     }
                     "Terminal" => {
                         terminal = val.trim().eq_ignore_ascii_case("true");
@@ -130,7 +138,7 @@ impl AppsSource {
             name,
             exec,
             terminal,
-            working_dir: None,
+            working_dir,
             icon,
             subtitle,
         })
@@ -140,6 +148,7 @@ impl AppsSource {
 impl AppsSource {
     pub fn index_all(&self) -> Result<Vec<Document>> {
         let mut docs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
 
         for dir in &self.search_dirs {
             if !dir.exists() {
@@ -158,6 +167,11 @@ impl AppsSource {
                     continue;
                 }
 
+                // Reserve the desktop ID before parsing. A per-user hidden
+                // entry masks a system entry even when it has no Exec line.
+                if !seen.insert(entry.file_name()) {
+                    continue;
+                }
                 if let Some(entry) = Self::parse_desktop_file(&path) {
                     docs.push(Document {
                         id: DocId(format!("app:{}", entry.desktop_id)),
@@ -231,29 +245,17 @@ impl crate::source::IndexerSource for AppsSource {
             .collect())
     }
 
+    fn reconcile_on_startup(&self) -> bool {
+        true
+    }
+
     fn on_fs_events(
         &self,
         ctx: &crate::source::SourceContext,
-        events: &[crate::source::SourceEvent],
+        _events: &[crate::source::SourceEvent],
         sink: &dyn crate::source::MutationSink,
     ) -> Result<()> {
-        let instance_id = ctx.instance_id.to_string();
-        let docs = self.index_all()?;
-        let n = docs.len();
-        if !docs.is_empty() {
-            let mut batch: Vec<Document> = Vec::with_capacity(n);
-            for mut doc in docs {
-                doc.source_instance = instance_id.clone();
-                batch.push(doc);
-            }
-            sink.emit(crate::source::Mutation::UpsertMany(batch))?;
-        }
-        tracing::info!(
-            "apps: {} fs event(s) -> reindexed {} application(s)",
-            events.len(),
-            n
-        );
-        Ok(())
+        self.reindex_full(ctx, sink)
     }
 
     fn reindex_full(
@@ -262,11 +264,11 @@ impl crate::source::IndexerSource for AppsSource {
         sink: &dyn crate::source::MutationSink,
     ) -> Result<()> {
         let instance_id = ctx.instance_id.to_string();
+        let docs = self.index_all()?;
         sink.emit(crate::source::Mutation::DeleteSourceInstance {
             instance_id: instance_id.clone(),
         })?;
 
-        let docs = self.index_all()?;
         if !docs.is_empty() {
             let mut batch: Vec<Document> = Vec::with_capacity(docs.len());
             for mut doc in docs {
@@ -283,6 +285,41 @@ impl crate::source::IndexerSource for AppsSource {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn last_app_removed_clears_the_instance() {
+        use crate::source::{IndexerSource, Mutation, MutationSink, SourceContext};
+        #[derive(Default)]
+        struct Capture(std::sync::Mutex<Vec<Mutation>>);
+        impl MutationSink for Capture {
+            fn emit(&self, m: Mutation) -> Result<()> {
+                self.0.lock().unwrap().push(m);
+                Ok(())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut source = AppsSource::new();
+        source.search_dirs = vec![tmp.path().to_owned()];
+        let sink = Capture::default();
+        let ctx = SourceContext {
+            instance_id: "apps",
+            state_dir: tmp.path(),
+        };
+        let path = tmp.path().join("example.desktop");
+        fs::write(
+            &path,
+            "[Desktop Entry]\nType=Application\nName=Example\nExec=example\n",
+        )
+        .unwrap();
+        source.reindex_full(&ctx, &sink).unwrap();
+        fs::remove_file(path).unwrap();
+        source.on_fs_events(&ctx, &[], &sink).unwrap();
+        let mutations = sink.0.into_inner().unwrap();
+        assert!(matches!(&mutations[..], [
+            Mutation::DeleteSourceInstance { .. }, Mutation::UpsertMany(docs),
+            Mutation::DeleteSourceInstance { .. }
+        ] if docs.len() == 1));
+    }
 
     #[test]
     fn test_parse_desktop_file_valid() {
@@ -441,6 +478,33 @@ Exec=/usr/bin/test %f %F %u %U
                 "--opt".to_string(),
                 "hello world".to_string(),
             ]
+        );
+    }
+
+    #[test]
+    fn local_mask_and_launch_directory_override_system_entry() {
+        let user = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let source = AppsSource {
+            search_dirs: vec![user.path().to_owned(), system.path().to_owned()],
+        };
+        let local = user.path().join("example.desktop");
+        fs::write(
+            system.path().join("example.desktop"),
+            "[Desktop Entry]\nName=System\nExec=system\n",
+        )
+        .unwrap();
+        fs::write(&local, "[Desktop Entry]\nHidden=true\n").unwrap();
+        assert!(source.index_all().unwrap().is_empty());
+        fs::write(
+            &local,
+            "[Desktop Entry]\nName=Example\nExec=example\nTerminal=true\nPath=/tmp\n",
+        )
+        .unwrap();
+        let docs = source.index_all().unwrap();
+        assert_eq!(docs.len(), 1);
+        assert!(
+            matches!(&docs[0].action, Action::Launch { working_dir: Some(dir), terminal: true, .. } if dir == Path::new("/tmp"))
         );
     }
 

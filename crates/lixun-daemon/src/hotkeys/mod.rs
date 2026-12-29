@@ -68,6 +68,18 @@ const KGLOBALACCEL_BUS: &str = "org.kde.kglobalaccel";
 const KGLOBALACCEL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const KGLOBALACCEL_PROBE_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Listen without registering or changing a desktop binding while configuration is invalid.
+/// Compositor bindings that invoke the CLI use the regular control socket.
+pub fn listen_for_existing_toggle() -> mpsc::Receiver<()> {
+    let (tx, rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        if kglobalaccel_available().await {
+            let _ = kglobalaccel::listen_existing(tx).await;
+        }
+    });
+    rx
+}
+
 pub async fn spawn_global_toggle_listener(
     preferred_trigger: String,
     state_dir: PathBuf,

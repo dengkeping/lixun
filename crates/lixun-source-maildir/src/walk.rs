@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-pub fn walk_messages(root: &Path) -> Vec<PathBuf> {
+pub fn walk_messages(root: &Path) -> Result<Vec<PathBuf>, walkdir::Error> {
     let mut out = Vec::new();
     for entry in WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| !is_tmp_dir(e.path()))
-        .filter_map(|e| e.ok())
     {
+        let entry = entry?;
         if !entry.file_type().is_file() {
             continue;
         }
@@ -17,7 +17,7 @@ pub fn walk_messages(root: &Path) -> Vec<PathBuf> {
         }
         out.push(entry.path().to_path_buf());
     }
-    out
+    Ok(out)
 }
 
 pub fn is_message_path(path: &Path) -> bool {

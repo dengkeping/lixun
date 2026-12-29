@@ -9,6 +9,7 @@ use anyhow::Result;
 use lixun_core::Document;
 use lixun_index::{LixunIndex, TantivyDoc, TantivyIndexWriter};
 use lixun_mutation::{MutationBatch, MutationBroadcaster, NoopBroadcaster, UpsertedDoc};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -70,7 +71,7 @@ pub enum Mutation {
     /// `prefix + "/"`. Sole entry point for directory removals and
     /// rename-aways: a watched dir vanishes, the watcher emits this
     /// once, and the writer enumerates affected ids client-side from
-    /// `all_doc_ids()` plus any uncommitted upserts staged in the same
+    /// `subtree_doc_ids()` plus any uncommitted upserts staged in the same
     /// batch, then issues exact-term deletes — no Tantivy schema
     /// change, no prefix/regex query.
     DeleteSubtree(String),
@@ -95,10 +96,12 @@ pub enum Mutation {
         doc_id: String,
         body: String,
         expected_mtime: Option<i64>,
+        /// Production OCR records are removed only after a durable write.
+        receipt: Option<oneshot::Sender<Result<u64>>>,
     },
     /// Reply woken with the commit generation once every prior mutation has
     /// been applied and a commit has completed.
-    Barrier(oneshot::Sender<u64>),
+    Barrier(oneshot::Sender<Result<u64>>),
     /// Reply woken once every prior mutation has been applied to the
     /// index writer — NOT necessarily committed. Cheap backpressure
     /// ack for bulk producers (crawl batches): unlike `Barrier`, it
@@ -108,7 +111,7 @@ pub enum Mutation {
     Applied(oneshot::Sender<()>),
     Shutdown,
     /// Force a commit now and reply with the resulting generation.
-    CommitNow(oneshot::Sender<u64>),
+    CommitNow(oneshot::Sender<Result<u64>>),
 }
 
 #[derive(Clone)]
@@ -128,7 +131,7 @@ impl IndexMutationTx {
         let (tx, rx) = oneshot::channel();
         self.send(Mutation::Barrier(tx)).await?;
         rx.await
-            .map_err(|_| anyhow::anyhow!("barrier dropped before commit"))
+            .map_err(|_| anyhow::anyhow!("barrier dropped before commit"))?
     }
 
     /// Wait until every previously sent mutation has been applied to
@@ -142,7 +145,8 @@ impl IndexMutationTx {
     pub async fn commit_now(&self) -> Result<u64> {
         let (tx, rx) = oneshot::channel();
         self.send(Mutation::CommitNow(tx)).await?;
-        rx.await.map_err(|_| anyhow::anyhow!("commit_now dropped"))
+        rx.await
+            .map_err(|_| anyhow::anyhow!("commit_now dropped"))?
     }
 }
 
@@ -166,7 +170,7 @@ pub struct SearchHandle {
     index: Arc<LixunIndex>,
     permits: Arc<Semaphore>,
     /// Bounded lexical result cache keyed by (query text, limit, category,
-    /// reload epoch). The epoch component means a commit+reload
+    /// reload epoch, hidden ids). The epoch component means a commit+reload
     /// naturally invalidates every prior entry; stage-2 (frecency /
     /// latch) is applied downstream per request, so click feedback
     /// stays live even on a cache hit.
@@ -177,20 +181,30 @@ type CachedPairs = Vec<(lixun_core::Hit, lixun_core::ScoreBreakdown)>;
 
 type CacheKey = (String, u32, Option<lixun_core::Category>, u64);
 
-struct ResultCache(std::collections::HashMap<CacheKey, CachedPairs>);
+#[derive(Default)]
+struct ResultCache {
+    hidden: Arc<BTreeSet<String>>,
+    pages: std::collections::HashMap<CacheKey, CachedPairs>,
+}
 
 const RESULT_CACHE_MAX: usize = 64;
 
 impl ResultCache {
-    fn get(&self, key: &CacheKey) -> Option<CachedPairs> {
-        self.0.get(key).cloned()
+    fn get(&self, key: &CacheKey, hidden: &Arc<BTreeSet<String>>) -> Option<CachedPairs> {
+        if self.hidden != *hidden {
+            return None;
+        }
+        self.pages.get(key).cloned()
     }
 
-    fn put(&mut self, key: CacheKey, pairs: CachedPairs) {
-        if self.0.len() >= RESULT_CACHE_MAX {
-            self.0.clear();
+    fn put(&mut self, key: CacheKey, hidden: Arc<BTreeSet<String>>, pairs: CachedPairs) {
+        // Keep one shared snapshot for the entire cache. A hide or unhide
+        // invalidates the pages without copying or hashing ids on every hit.
+        if self.pages.len() >= RESULT_CACHE_MAX || self.hidden != hidden {
+            self.pages.clear();
         }
-        self.0.insert(key, pairs);
+        self.hidden = hidden;
+        self.pages.insert(key, pairs);
     }
 }
 
@@ -203,9 +217,7 @@ impl SearchHandle {
         Self {
             index,
             permits: Arc::new(Semaphore::new(concurrency.max(1))),
-            result_cache: Arc::new(std::sync::Mutex::new(ResultCache(
-                std::collections::HashMap::new(),
-            ))),
+            result_cache: Arc::default(),
         }
     }
 
@@ -214,18 +226,21 @@ impl SearchHandle {
         F: FnOnce(&LixunIndex) -> Result<R> + Send + 'static,
         R: Send + 'static,
     {
-        let _permit = self
+        let permit = self
             .permits
             .clone()
             .acquire_owned()
             .await
             .map_err(|_| anyhow::anyhow!("search semaphore closed"))?;
         let index = Arc::clone(&self.index);
-        let res = tokio::task::spawn_blocking(move || f(&index))
-            .await
-            .map_err(|e| anyhow::anyhow!("search task join error: {e}"))?;
-        drop(_permit);
-        res
+        // A cancelled request cannot cancel a running blocking job. Let
+        // the job retain its concurrency slot until it really finishes.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            f(&index)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("search task join error: {e}"))?
     }
 
     pub async fn search(&self, query: &lixun_core::Query) -> Result<Vec<lixun_core::Hit>> {
@@ -245,6 +260,15 @@ impl SearchHandle {
         query: &lixun_core::Query,
         category: Option<lixun_core::Category>,
     ) -> Result<CachedPairs> {
+        self.search_visible(query, category, Arc::default()).await
+    }
+
+    pub async fn search_visible(
+        &self,
+        query: &lixun_core::Query,
+        category: Option<lixun_core::Category>,
+        hidden: Arc<BTreeSet<String>>,
+    ) -> Result<CachedPairs> {
         let key = (
             query.text.clone(),
             query.limit,
@@ -252,16 +276,17 @@ impl SearchHandle {
             self.index.reload_epoch(),
         );
         if let Ok(cache) = self.result_cache.lock()
-            && let Some(pairs) = cache.get(&key)
+            && let Some(pairs) = cache.get(&key, &hidden)
         {
             return Ok(pairs);
         }
         let q = query.clone();
+        let excluded = Arc::clone(&hidden);
         let pairs = self
-            .run_blocking(move |idx| idx.search_in_category(&q, category))
+            .run_blocking(move |idx| idx.search_visible(&q, category, &excluded))
             .await?;
         if let Ok(mut cache) = self.result_cache.lock() {
-            cache.put(key, pairs.clone());
+            cache.put(key, hidden, pairs.clone());
         }
         Ok(pairs)
     }
@@ -304,6 +329,20 @@ impl SearchHandle {
     /// read blocks the calling thread.
     pub fn get_body_blocking(&self, doc_id: &str) -> Result<Option<String>> {
         self.index.get_body_by_id(doc_id)
+    }
+
+    pub fn get_body_if_current_blocking(
+        &self,
+        doc_id: &str,
+        mtime: i64,
+        size: u64,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .index
+            .get_doc_by_id(doc_id)?
+            .filter(|doc| doc.mtime == mtime && doc.size == size)
+            .and_then(|doc| doc.body)
+            .filter(|text| !text.trim().is_empty()))
     }
 
     /// Reconstruct a `Hit` + `ScoreBreakdown` for a single doc without
@@ -351,7 +390,11 @@ impl lixun_mutation::DocStore for SearchHandle {
 
 pub fn spawn_writer_service(
     index: LixunIndex,
-) -> Result<(IndexMutationTx, SearchHandle, tokio::task::JoinHandle<()>)> {
+) -> Result<(
+    IndexMutationTx,
+    SearchHandle,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
     spawn_writer_service_with_broadcaster(
         index,
         Arc::new(NoopBroadcaster),
@@ -362,8 +405,8 @@ pub fn spawn_writer_service(
 
 /// Variant of [`spawn_writer_service`] that fires
 /// `broadcaster.broadcast` from `tokio::task::spawn_blocking` after
-/// every successful commit. The writer task never awaits on the
-/// broadcaster, so a slow consumer cannot stall index commits.
+/// every successful commit. A bounded queue serializes committed generations
+/// and applies backpressure only when the consumer falls behind.
 ///
 /// `tantivy_heap_bytes` and `tantivy_num_threads` are seeded from the
 /// active [`lixun_core::ImpactProfile`] by the daemon caller.
@@ -372,7 +415,11 @@ pub fn spawn_writer_service_with_broadcaster(
     broadcaster: Arc<dyn MutationBroadcaster>,
     tantivy_heap_bytes: usize,
     tantivy_num_threads: usize,
-) -> Result<(IndexMutationTx, SearchHandle, tokio::task::JoinHandle<()>)> {
+) -> Result<(
+    IndexMutationTx,
+    SearchHandle,
+    tokio::task::JoinHandle<Result<()>>,
+)> {
     let num_threads = tantivy_num_threads.max(1);
     let writer = index.writer_with_num_threads(num_threads, tantivy_heap_bytes)?;
 
@@ -398,12 +445,28 @@ async fn writer_loop(
     mut rx: mpsc::Receiver<Mutation>,
     broadcaster: Arc<dyn MutationBroadcaster>,
     heap_bytes: usize,
-) {
+) -> Result<()> {
     let mut dirty = false;
     let mut last_commit = Instant::now();
     let mut generation: u64 = 0;
-    let mut pending_barriers: Vec<oneshot::Sender<u64>> = Vec::new();
-    let mut pending_batch = MutationBatch::default();
+    let mut pending_barriers: Vec<oneshot::Sender<Result<u64>>> = Vec::new();
+    let mut pending_batch = PendingBatch {
+        needs_delete_ids: broadcaster.needs_delete_ids(),
+        ..Default::default()
+    };
+    let (committed, mut batches) = mpsc::channel::<MutationBatch>(2);
+    let delivery = tokio::spawn(async move {
+        while let Some(batch) = batches.recv().await {
+            let generation = batch.generation;
+            let consumer = broadcaster.clone();
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || consumer.broadcast(&batch)).await
+            {
+                BROADCAST_FAILURES.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(generation, %error, "IndexService: post-commit broadcast failed");
+            }
+        }
+    });
     // Prefixes deleted by `DeleteSubtree` in the current uncommitted
     // batch. `collect_subtree_ids` only sees committed ids plus
     // already-staged upserts, so an upsert that was queued in the
@@ -412,7 +475,7 @@ async fn writer_loop(
     // upsert landing under a tombstoned prefix before the next
     // commit is dropped instead. Cleared by `do_commit` once the
     // batch is durable.
-    let mut subtree_tombstones: Vec<String> = Vec::new();
+    let mut subtree_tombstones: HashSet<String> = HashSet::new();
     let mut commit_tick = tokio::time::interval(COMMIT_CHECK_INTERVAL);
     commit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -423,9 +486,8 @@ async fn writer_loop(
     );
 
     loop {
+        // Give the commit timer a chance even during a sustained import.
         tokio::select! {
-            biased;
-
             maybe_mutation = rx.recv() => {
                 let Some(mutation) = maybe_mutation else {
                     break;
@@ -435,7 +497,7 @@ async fn writer_loop(
 
                     Mutation::Barrier(reply) => {
                         if !dirty {
-                            let _ = reply.send(generation);
+                            let _ = reply.send(Ok(generation));
                         } else {
                             pending_barriers.push(reply);
                         }
@@ -458,11 +520,7 @@ async fn writer_loop(
                             &mut dirty,
                             &mut last_commit,
                         ) {
-                            Ok(()) => flush_post_commit(
-                                &mut pending_batch,
-                                generation,
-                                &broadcaster,
-                            ),
+                            Ok(()) => pending_batch.flush(generation, &committed).await?,
                             Err(e) => {
                                 tracing::error!("IndexService: commit_now failed: {}", e);
                             }
@@ -470,7 +528,7 @@ async fn writer_loop(
                     }
 
                     Mutation::Upsert(doc) => {
-                        if discard_removed_document(&doc, &subtree_tombstones, &mut pending_batch) {
+                        if discard_removed_document(&doc, &subtree_tombstones) {
                             tracing::debug!(
                                 "IndexService: upsert {} dropped, subtree deleted in this batch",
                                 doc.id.0
@@ -478,14 +536,14 @@ async fn writer_loop(
                         } else if let Err(e) = apply_upsert(&shared, &mut writer, doc.as_ref()) {
                             tracing::warn!("IndexService: upsert {} failed: {}", doc.id.0, e);
                         } else {
-                            pending_batch.upserts.push(upserted_doc_from(doc.as_ref()));
+                            pending_batch.upsert(doc.as_ref());
                             dirty = true;
                         }
                     }
 
                     Mutation::UpsertMany(docs) => {
                         for doc in &docs {
-                            if discard_removed_document(doc, &subtree_tombstones, &mut pending_batch) {
+                            if discard_removed_document(doc, &subtree_tombstones) {
                                 tracing::debug!(
                                     "IndexService: upsert {} dropped, subtree deleted in this batch",
                                     doc.id.0
@@ -493,7 +551,7 @@ async fn writer_loop(
                             } else if let Err(e) = apply_upsert(&shared, &mut writer, doc) {
                                 tracing::warn!("IndexService: upsert {} failed: {}", doc.id.0, e);
                             } else {
-                                pending_batch.upserts.push(upserted_doc_from(doc));
+                                pending_batch.upsert(doc);
                                 dirty = true;
                             }
                         }
@@ -503,24 +561,21 @@ async fn writer_loop(
                         if let Err(e) = apply_delete(&shared, &mut writer, &id) {
                             tracing::warn!("IndexService: delete {} failed: {}", id, e);
                         } else {
-                            pending_batch.deletes.push(id);
+                            pending_batch.delete(id);
                             dirty = true;
                         }
                     }
 
                     Mutation::DeleteMany(ids) => {
-                    dirty |= apply_deletes(&shared, &mut writer, &mut pending_batch, ids);
-                }
-                Mutation::ReconcileFiles(mut ids, policy) => {
-                    ids.retain(|id| id.strip_prefix("fs:").is_some_and(|p| policy.should_remove(std::path::Path::new(p))));
-                    dirty |= apply_deletes(&shared, &mut writer, &mut pending_batch, ids);
-                }
+                        dirty |= apply_deletes(&shared, &mut writer, &mut pending_batch, ids);
+                    }
+                    Mutation::ReconcileFiles(mut ids, policy) => {
+                        ids.retain(|id| id.strip_prefix("fs:").is_some_and(|p| policy.should_remove(std::path::Path::new(p))));
+                        dirty |= apply_deletes(&shared, &mut writer, &mut pending_batch, ids);
+                    }
 
                     Mutation::DeleteSubtree(prefix) => {
                         let matched = collect_subtree_ids(&shared, &pending_batch, &prefix);
-                        pending_batch
-                            .upserts
-                            .retain(|u| !id_in_subtree(&u.doc_id, &prefix));
                         for id in matched {
                             if let Err(e) = apply_delete(&shared, &mut writer, &id) {
                                 tracing::warn!(
@@ -529,18 +584,16 @@ async fn writer_loop(
                                     e
                                 );
                             } else {
-                                pending_batch.deletes.push(id);
+                                pending_batch.delete(id);
                                 dirty = true;
                             }
                         }
-                        if !subtree_tombstones.contains(&prefix) {
-                            subtree_tombstones.push(prefix);
-                        }
+                        subtree_tombstones.insert(prefix);
                     }
 
                     Mutation::DeleteSourceInstance { instance_id } => {
                         if let Err(e) =
-                            apply_delete_source_instance(&shared, &mut writer, &instance_id)
+                            apply_delete_source_instance(&shared, &mut writer, &instance_id, &mut pending_batch)
                         {
                             tracing::warn!(
                                 "IndexService: delete_source_instance {} failed: {}",
@@ -552,10 +605,6 @@ async fn writer_loop(
                                 "IndexService: purged all docs for source instance {}",
                                 instance_id
                             );
-                            // No broadcast: apply_delete_source_instance does
-                            // not return the affected doc_ids, and instance_id
-                            // is not a doc_id. Broadcasting it would corrupt
-                            // any consumer that keys off doc_id.
                             dirty = true;
                         }
                     }
@@ -564,6 +613,7 @@ async fn writer_loop(
                         doc_id,
                         body,
                         expected_mtime,
+                        receipt,
                     } => {
                         if id_tombstoned(&doc_id, &subtree_tombstones) {
                             tracing::debug!(
@@ -580,7 +630,8 @@ async fn writer_loop(
                                 expected_mtime,
                             ) {
                                 Ok(Some(updated)) => {
-                                    pending_batch.upserts.push(upserted_doc_from(&updated));
+                                    pending_batch.upsert(&updated);
+                                    pending_barriers.extend(receipt);
                                     dirty = true;
                                 }
                                 Ok(None) => {
@@ -611,11 +662,7 @@ async fn writer_loop(
                         &mut dirty,
                         &mut last_commit,
                     ) {
-                        Ok(()) => flush_post_commit(
-                            &mut pending_batch,
-                            generation,
-                            &broadcaster,
-                        ),
+                        Ok(()) => pending_batch.flush(generation, &committed).await?,
                         Err(e) => {
                             tracing::error!("IndexService: periodic commit failed: {}", e);
                         }
@@ -626,7 +673,8 @@ async fn writer_loop(
     }
 
     tracing::info!("IndexService: shutdown, draining and committing");
-    while let Ok(mutation) = rx.try_recv() {
+    rx.close();
+    while let Some(mutation) = rx.recv().await {
         dirty |= drain_mutation(
             mutation,
             &shared,
@@ -637,7 +685,7 @@ async fn writer_loop(
         );
     }
     if dirty {
-        let _ = do_commit(
+        do_commit(
             &shared,
             &mut writer,
             &mut generation,
@@ -645,16 +693,19 @@ async fn writer_loop(
             &mut subtree_tombstones,
             &mut dirty,
             &mut last_commit,
-        );
-        flush_post_commit(&mut pending_batch, generation, &broadcaster);
+        )?;
+        pending_batch.flush(generation, &committed).await?;
     }
     for reply in pending_barriers.drain(..) {
-        let _ = reply.send(generation);
+        let _ = reply.send(Ok(generation));
     }
+    drop(committed);
+    delivery.await?;
     tracing::info!(
         "IndexService: writer task exiting at generation {}",
         generation
     );
+    Ok(())
 }
 
 fn apply_upsert(
@@ -678,17 +729,20 @@ fn apply_delete(
 fn apply_deletes(
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
-    batch: &mut MutationBatch,
+    batch: &mut PendingBatch,
     ids: Vec<String>,
 ) -> bool {
-    let before = batch.deletes.len();
+    let mut changed = false;
     for id in ids {
         match apply_delete(shared, writer, &id) {
-            Ok(()) => batch.deletes.push(id),
+            Ok(()) => {
+                batch.delete(id);
+                changed = true;
+            }
             Err(error) => tracing::warn!(%error, "IndexService: delete failed"),
         }
     }
-    batch.deletes.len() != before
+    changed
 }
 
 fn id_in_subtree(id: &str, prefix: &str) -> bool {
@@ -704,17 +758,17 @@ fn id_in_subtree(id: &str, prefix: &str) -> bool {
 /// True when `id` falls under any subtree prefix deleted earlier in
 /// the current uncommitted batch (see `subtree_tombstones` in
 /// `writer_loop`).
-fn id_tombstoned(id: &str, tombstones: &[String]) -> bool {
-    tombstones.iter().any(|p| id_in_subtree(id, p))
+fn id_tombstoned(id: &str, tombstones: &HashSet<String>) -> bool {
+    !tombstones.is_empty()
+        && (tombstones.contains(id)
+            || id
+                .match_indices('/')
+                .any(|(end, _)| tombstones.contains(&id[..end])))
 }
 
 // A late extraction can arrive after a subtree was removed. A file
 // recreated before commit is valid only if its current snapshot still matches.
-fn discard_removed_document(
-    doc: &Document,
-    prefixes: &[String],
-    pending: &mut MutationBatch,
-) -> bool {
+fn discard_removed_document(doc: &Document, prefixes: &HashSet<String>) -> bool {
     if !id_tombstoned(&doc.id.0, prefixes) {
         return false;
     }
@@ -731,33 +785,26 @@ fn discard_removed_document(
     if !mtime.is_some_and(|t| t.as_secs() as i64 == doc.mtime) || meta.len() != doc.size {
         return true;
     }
-    pending.deletes.retain(|id| id != &doc.id.0);
     false
 }
 
 fn collect_subtree_ids(
     shared: &LixunIndex,
-    pending_batch: &MutationBatch,
+    pending_batch: &PendingBatch,
     prefix: &str,
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    match shared.all_doc_ids() {
-        Ok(committed) => {
-            for id in committed {
-                if id_in_subtree(&id, prefix) {
-                    out.push(id);
-                }
-            }
-        }
+    match shared.subtree_doc_ids(prefix) {
+        Ok(committed) => out.extend(committed),
         Err(e) => {
             tracing::warn!(
-                "IndexService: delete_subtree({}) all_doc_ids failed: {}",
+                "IndexService: delete_subtree({}) subtree_doc_ids failed: {}",
                 prefix,
                 e
             );
         }
     }
-    for u in &pending_batch.upserts {
+    for u in pending_batch.upserts.values() {
         if id_in_subtree(&u.doc_id, prefix) {
             out.push(u.doc_id.clone());
         }
@@ -790,7 +837,7 @@ fn collect_subtree_ids(
 fn apply_upsert_body(
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
-    pending_batch: &MutationBatch,
+    pending_batch: &PendingBatch,
     doc_id: &str,
     body: String,
     expected_mtime: Option<i64>,
@@ -799,10 +846,13 @@ fn apply_upsert_body(
         tracing::debug!("IndexService: upsert_body skipped, doc gone: {}", doc_id);
         return Ok(None);
     };
+    if pending_batch.deletes.contains(doc_id) {
+        return Ok(None);
+    }
     if let Some(expected) = expected_mtime {
-        if doc.mtime > expected {
+        if doc.mtime != expected {
             tracing::warn!(
-                "IndexService: upsert_body {} skipped, committed doc mtime {} newer than OCR snapshot {}",
+                "IndexService: upsert_body {} skipped, committed doc mtime {} differs from OCR snapshot {}",
                 doc_id,
                 doc.mtime,
                 expected
@@ -811,13 +861,12 @@ fn apply_upsert_body(
         }
         if let Some(staged) = pending_batch
             .upserts
-            .iter()
-            .filter(|u| u.doc_id == doc_id && u.mtime > expected)
+            .get(doc_id)
+            .filter(|u| u.mtime != expected)
             .map(|u| u.mtime)
-            .max()
         {
             tracing::warn!(
-                "IndexService: upsert_body {} skipped, staged upsert mtime {} newer than OCR snapshot {}",
+                "IndexService: upsert_body {} skipped, staged upsert mtime {} differs from OCR snapshot {}",
                 doc_id,
                 staged,
                 expected
@@ -834,23 +883,53 @@ fn apply_delete_source_instance(
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
     instance_id: &str,
+    batch: &mut PendingBatch,
 ) -> Result<()> {
+    let mut removed = if batch.needs_delete_ids {
+        shared.source_doc_ids(instance_id)?
+    } else {
+        HashSet::new()
+    };
+    // An upsert can have moved an existing document to a different instance.
+    for (id, doc) in &batch.upserts {
+        if doc.source_instance == instance_id {
+            removed.insert(id.clone());
+        } else {
+            removed.remove(id);
+        }
+    }
     shared.delete_by_source_instance(instance_id, writer)?;
+    for id in removed {
+        batch.delete(id);
+    }
     Ok(())
+}
+
+// A failed commit cannot be acknowledged by a later unrelated commit.
+// Retain the batch for retry, but let its callers finish with an error.
+fn fail_commit_waiters(waiters: &mut Vec<oneshot::Sender<Result<u64>>>, error: &anyhow::Error) {
+    for reply in waiters.drain(..) {
+        let _ = reply.send(Err(anyhow::anyhow!("index commit failed: {error:#}")));
+    }
 }
 
 fn do_commit(
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
     generation: &mut u64,
-    pending_barriers: &mut Vec<oneshot::Sender<u64>>,
-    subtree_tombstones: &mut Vec<String>,
+    pending_barriers: &mut Vec<oneshot::Sender<Result<u64>>>,
+    subtree_tombstones: &mut HashSet<String>,
     dirty: &mut bool,
     last_commit: &mut Instant,
 ) -> Result<()> {
     let start = Instant::now();
-    shared.commit(writer)?;
-    shared.reload()?;
+    if let Err(error) = shared
+        .commit(writer)
+        .and_then(|()| shared.reload().map_err(Into::into))
+    {
+        fail_commit_waiters(pending_barriers, &error);
+        return Err(error);
+    }
     tracing::debug!(target: "tantivy_reload", "reload triggered");
     *generation += 1;
     *dirty = false;
@@ -874,7 +953,7 @@ fn do_commit(
     // are visible to the next searcher"; acking between commit and
     // reload would let them read a pre-reload generation.
     for reply in pending_barriers.drain(..) {
-        let _ = reply.send(*generation);
+        let _ = reply.send(Ok(*generation));
     }
     Ok(())
 }
@@ -889,33 +968,40 @@ fn upserted_doc_from(doc: &Document) -> UpsertedDoc {
     }
 }
 
-fn flush_post_commit(
-    pending_batch: &mut MutationBatch,
-    generation: u64,
-    broadcaster: &Arc<dyn MutationBroadcaster>,
-) {
-    if pending_batch.is_empty() {
-        return;
+/// A generation represents the final state of each document. Keep upserts
+/// and deletions disjoint even across a source-wide purge and reimport.
+#[derive(Default)]
+struct PendingBatch {
+    upserts: HashMap<String, UpsertedDoc>,
+    deletes: HashSet<String>,
+    needs_delete_ids: bool,
+}
+
+impl PendingBatch {
+    fn upsert(&mut self, doc: &Document) {
+        self.deletes.remove(&doc.id.0);
+        self.upserts
+            .insert(doc.id.0.clone(), upserted_doc_from(doc));
     }
-    pending_batch.generation = generation;
-    let batch = std::mem::take(pending_batch);
-    let bcaster = Arc::clone(broadcaster);
-    // Fire-and-forget by design — the writer task must never await
-    // the broadcaster — but the outcome is still observed: a watcher
-    // task awaits the blocking handle so a panicking broadcaster is
-    // logged and counted instead of vanishing with a dropped
-    // JoinHandle.
-    let join = tokio::task::spawn_blocking(move || bcaster.broadcast(&batch));
-    tokio::spawn(async move {
-        if let Err(e) = join.await {
-            BROADCAST_FAILURES.fetch_add(1, Ordering::Relaxed);
-            tracing::error!(
-                "IndexService: post-commit broadcast for generation {} failed: {}",
-                generation,
-                e
-            );
+
+    fn delete(&mut self, id: String) {
+        self.upserts.remove(&id);
+        self.deletes.insert(id);
+    }
+
+    async fn flush(&mut self, generation: u64, tx: &mpsc::Sender<MutationBatch>) -> Result<()> {
+        if self.upserts.is_empty() && self.deletes.is_empty() {
+            return Ok(());
         }
-    });
+        let batch = MutationBatch {
+            generation,
+            upserts: std::mem::take(&mut self.upserts).into_values().collect(),
+            deletes: std::mem::take(&mut self.deletes).into_iter().collect(),
+        };
+        tx.send(batch)
+            .await
+            .map_err(|_| anyhow::anyhow!("post-commit delivery stopped"))
+    }
 }
 
 pub fn fs_doc_id(path: &std::path::Path) -> String {
@@ -927,7 +1013,7 @@ pub fn index_file(
     max_file_size_mb: u64,
     caps: &lixun_extract::ExtractorCapabilities,
     enqueue: Option<&dyn lixun_sources::OcrEnqueue>,
-    body_checker: Option<&dyn lixun_sources::HasBody>,
+    _body_checker: Option<&dyn lixun_sources::HasBody>,
     min_image_side_px: u32,
 ) -> Result<Document> {
     use lixun_core::{Action, Category, DocId};
@@ -958,24 +1044,13 @@ pub fn index_file(
             path,
             caps,
             enqueue,
-            body_checker,
+            None, // No manifest proof of the subsecond version on this path.
             min_image_side_px,
         ) {
             Ok(Some(text)) => (Some(text), false),
-            // Extract returned Ok(None) — source has no synchronous
-            // body to offer (cache HIT with empty text, or OCR
-            // deferred). If the live index already carries a body
-            // for this doc (recovered by a prior OCR pass), preserve
-            // it instead of clobbering it with None. reindex_full
-            // wipes the manifest so every file looks changed; without
-            // this guard the OCR-recovered text would be lost and
-            // then re-enqueued on the next pass, wasting a full OCR
-            // cycle per affected document.
-            Ok(None) => {
-                let preserved =
-                    body_checker.and_then(|bc| bc.get_body(&fs_doc_id(path)).ok().flatten());
-                (preserved, false)
-            }
+            // FsSource already handles versioned OCR reuse. Empty text
+            // from a normal document must replace its previous contents.
+            Ok(None) => (None, false),
             Err(_) => (None, true),
         }
     } else {
@@ -1018,33 +1093,33 @@ fn drain_mutation(
     mutation: Mutation,
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
-    pending_batch: &mut MutationBatch,
-    pending_barriers: &mut Vec<oneshot::Sender<u64>>,
-    subtree_tombstones: &mut Vec<String>,
+    pending_batch: &mut PendingBatch,
+    pending_barriers: &mut Vec<oneshot::Sender<Result<u64>>>,
+    subtree_tombstones: &mut HashSet<String>,
 ) -> bool {
     let mut dirty = false;
     match mutation {
         Mutation::Upsert(doc) => {
-            if !discard_removed_document(&doc, subtree_tombstones, pending_batch)
+            if !discard_removed_document(&doc, subtree_tombstones)
                 && apply_upsert(shared, writer, doc.as_ref()).is_ok()
             {
-                pending_batch.upserts.push(upserted_doc_from(doc.as_ref()));
+                pending_batch.upsert(doc.as_ref());
             }
             dirty = true;
         }
         Mutation::UpsertMany(docs) => {
             for doc in &docs {
-                if !discard_removed_document(doc, subtree_tombstones, pending_batch)
+                if !discard_removed_document(doc, subtree_tombstones)
                     && apply_upsert(shared, writer, doc).is_ok()
                 {
-                    pending_batch.upserts.push(upserted_doc_from(doc));
+                    pending_batch.upsert(doc);
                 }
                 dirty = true;
             }
         }
         Mutation::Delete(id) => {
             if apply_delete(shared, writer, &id).is_ok() {
-                pending_batch.deletes.push(id);
+                pending_batch.delete(id);
             }
             dirty = true;
         }
@@ -1061,33 +1136,30 @@ fn drain_mutation(
 
         Mutation::DeleteSubtree(prefix) => {
             let matched = collect_subtree_ids(shared, pending_batch, &prefix);
-            pending_batch
-                .upserts
-                .retain(|u| !id_in_subtree(&u.doc_id, &prefix));
             for id in matched {
                 if apply_delete(shared, writer, &id).is_ok() {
-                    pending_batch.deletes.push(id);
+                    pending_batch.delete(id);
                 }
                 dirty = true;
             }
-            if !subtree_tombstones.contains(&prefix) {
-                subtree_tombstones.push(prefix);
-            }
+            subtree_tombstones.insert(prefix);
         }
         Mutation::DeleteSourceInstance { instance_id } => {
-            let _ = apply_delete_source_instance(shared, writer, &instance_id);
+            let _ = apply_delete_source_instance(shared, writer, &instance_id, pending_batch);
             dirty = true;
         }
         Mutation::UpsertBody {
             doc_id,
             body,
             expected_mtime,
+            receipt,
         } => {
             if !id_tombstoned(&doc_id, subtree_tombstones)
                 && let Ok(Some(updated)) =
                     apply_upsert_body(shared, writer, pending_batch, &doc_id, body, expected_mtime)
             {
-                pending_batch.upserts.push(upserted_doc_from(&updated));
+                pending_batch.upsert(&updated);
+                pending_barriers.extend(receipt);
                 dirty = true;
             }
         }
@@ -1166,7 +1238,7 @@ mod tests {
     }
 
     #[test]
-    fn index_file_preserves_existing_body_when_extract_returns_none() {
+    fn index_file_clears_existing_body_when_text_is_empty() {
         with_isolated_cache(|| {
             let tmp = tempfile::tempdir().unwrap();
             let txt = tmp.path().join("empty.txt");
@@ -1177,11 +1249,7 @@ mod tests {
             let body_checker = MockBodyChecker::with_body(&doc_id, "recovered by ocr");
 
             let doc = index_file(&txt, 100, &caps, None, Some(&body_checker), 0).unwrap();
-            assert_eq!(
-                doc.body.as_deref(),
-                Some("recovered by ocr"),
-                "extract=Ok(None) with indexed body must preserve the existing body",
-            );
+            assert!(doc.body.is_none(), "truncation must clear indexed text");
             assert!(!doc.extract_fail);
         });
     }
@@ -1250,11 +1318,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn delivery_follows_commit_order_and_only_sends_final_state() {
+        #[derive(Default)]
+        struct Recorder(std::sync::Mutex<Vec<MutationBatch>>);
+        impl MutationBroadcaster for Recorder {
+            fn broadcast(&self, batch: &MutationBatch) {
+                if batch.generation == 1 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                self.0.lock().unwrap().push(batch.clone());
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let idx =
+            LixunIndex::create_or_open(tmp.path(), lixun_core::RankingConfig::default()).unwrap();
+        let seen = Arc::new(Recorder::default());
+        let (tx, _, join) =
+            spawn_writer_service_with_broadcaster(idx, seen.clone(), DEFAULT_WRITER_HEAP_BYTES, 1)
+                .unwrap();
+        let doc = make_fs_doc("fs:/test");
+        let removed = make_fs_doc("fs:/old");
+        tx.send(Mutation::UpsertMany(vec![doc.clone(), removed]))
+            .await
+            .unwrap();
+        tx.commit_now().await.unwrap();
+        tx.send(Mutation::DeleteSourceInstance {
+            instance_id: doc.source_instance.clone(),
+        })
+        .await
+        .unwrap();
+        tx.send(Mutation::Upsert(Box::new(doc.clone())))
+            .await
+            .unwrap();
+        tx.commit_now().await.unwrap();
+        tx.send(Mutation::Upsert(Box::new(doc))).await.unwrap();
+        tx.send(Mutation::Delete("fs:/test".into())).await.unwrap();
+        tx.send(Mutation::Shutdown).await.unwrap();
+        join.await.unwrap().unwrap();
+        let batches = seen.0.lock().unwrap();
+        assert_eq!(
+            batches.iter().map(|b| b.generation).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(batches[1].upserts.len(), 1);
+        assert_eq!(batches[1].upserts[0].doc_id, "fs:/test");
+        assert_eq!(batches[1].deletes, ["fs:/old"]);
+        assert!(batches[2].upserts.is_empty());
+        assert_eq!(batches[2].deletes, ["fs:/test"]);
+    }
+
     fn fresh_writer_service() -> (
         tempfile::TempDir,
         IndexMutationTx,
         SearchHandle,
-        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<Result<()>>,
     ) {
         let tmp = tempfile::tempdir().unwrap();
         let idx = LixunIndex::create_or_open(
@@ -1264,6 +1382,25 @@ mod tests {
         .unwrap();
         let (tx, search, handle) = spawn_writer_service(idx).unwrap();
         (tmp, tx, search, handle)
+    }
+
+    #[tokio::test]
+    async fn failed_commit_releases_every_waiter_with_the_error() {
+        let (a, ra) = oneshot::channel();
+        let (b, rb) = oneshot::channel();
+        let mut waiters = vec![a, b];
+        fail_commit_waiters(&mut waiters, &anyhow::anyhow!("test failure"));
+        assert!(waiters.is_empty());
+        for reply in [ra, rb] {
+            assert!(
+                reply
+                    .await
+                    .unwrap()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("test failure")
+            );
+        }
     }
 
     #[tokio::test]
@@ -1293,6 +1430,7 @@ mod tests {
         let docs = vec![
             make_fs_doc("fs:/d"),
             make_fs_doc("fs:/d/a.txt"),
+            make_fs_doc("fs:/d.txt"),
             make_fs_doc("fs:/d/sub/b.txt"),
             make_fs_doc("fs:/other.txt"),
         ];
@@ -1310,6 +1448,7 @@ mod tests {
         let _ = tx.commit_now().await.unwrap();
 
         let after = search.all_doc_ids().await.unwrap();
+        assert!(after.contains("fs:/d.txt"), "similar sibling must survive");
         assert!(!after.contains("fs:/d"), "prefix doc must be purged");
         assert!(
             !after.contains("fs:/d/a.txt"),
@@ -1418,6 +1557,7 @@ mod tests {
             doc_id: "fs:/scan.png".into(),
             body: "stale ocr".into(),
             expected_mtime: Some(50),
+            receipt: None,
         })
         .await
         .unwrap();
@@ -1433,6 +1573,7 @@ mod tests {
             doc_id: "fs:/scan.png".into(),
             body: "fresh ocr".into(),
             expected_mtime: Some(100),
+            receipt: None,
         })
         .await
         .unwrap();
@@ -1463,6 +1604,7 @@ mod tests {
             doc_id: "fs:/scan.png".into(),
             body: "ocr of old bytes".into(),
             expected_mtime: Some(100),
+            receipt: None,
         })
         .await
         .unwrap();

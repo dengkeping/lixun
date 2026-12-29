@@ -110,6 +110,20 @@ pub(super) async fn run(
     );
     super::update_status(|st| st.bound = true);
 
+    listen_component(&root, &conn, tx).await
+}
+
+pub(super) async fn listen_existing(tx: mpsc::Sender<()>) -> Result<()> {
+    let conn = Connection::session().await?;
+    let root = zbus::Proxy::new(&conn, SERVICE, ROOT_PATH, ROOT_IFACE).await?;
+    listen_component(&root, &conn, tx).await
+}
+
+async fn listen_component(
+    root: &zbus::Proxy<'_>,
+    conn: &Connection,
+    tx: mpsc::Sender<()>,
+) -> Result<()> {
     let component_path: OwnedObjectPath = root
         .call("getComponent", &(COMPONENT_UNIQUE,))
         .await
@@ -119,7 +133,7 @@ pub(super) async fn run(
         component_path.as_str()
     );
 
-    supervisor_loop(conn, component_path, tx).await;
+    supervisor_loop(conn.clone(), component_path, tx).await;
     Ok(())
 }
 

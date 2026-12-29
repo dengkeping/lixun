@@ -238,6 +238,10 @@ fn initial_crawl(
 }
 
 fn dispatch_notify_event(raw_tx: &mpsc::Sender<RawEvent>, event: Event) {
+    if event.need_rescan() {
+        OVERFLOW_FLAG.store(true, Ordering::Relaxed);
+        OVERFLOW_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
     let intents: Vec<RawEvent> = match event.kind {
         EventKind::Remove(_) => event.paths.into_iter().map(RawEvent::Delete).collect(),
         EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::From)) => {
@@ -363,32 +367,23 @@ async fn coalescer_task(
 }
 
 fn drop_descendant_deletes(pending: HashMap<PathBuf, Intent>) -> Vec<(PathBuf, Intent)> {
-    let mut delete_paths: Vec<PathBuf> = pending
+    // Look up ancestors in the existing table. Comparing every pair of
+    // sibling paths made bulk deletion quadratic even before indexing.
+    let redundant: std::collections::HashSet<_> = pending
         .iter()
-        .filter(|(_, i)| matches!(i, Intent::Delete))
-        .map(|(p, _)| p.clone())
+        .filter(|(path, intent)| {
+            **intent == Intent::Delete
+                && path
+                    .ancestors()
+                    .skip(1)
+                    .any(|parent| pending.get(parent) == Some(&Intent::Delete))
+        })
+        .map(|(path, _)| path.clone())
         .collect();
-    delete_paths.sort_by_key(|p| p.as_os_str().len());
-    let mut covered: Vec<PathBuf> = Vec::with_capacity(delete_paths.len());
-    let mut redundant: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
-    for p in delete_paths {
-        if covered.iter().any(|parent| is_descendant(&p, parent)) {
-            redundant.insert(p);
-        } else {
-            covered.push(p);
-        }
-    }
     pending
         .into_iter()
-        .filter(|(p, i)| !(matches!(i, Intent::Delete) && redundant.contains(p)))
+        .filter(|(path, _)| !redundant.contains(path))
         .collect()
-}
-
-fn is_descendant(child: &Path, parent: &Path) -> bool {
-    if child == parent {
-        return false;
-    }
-    child.starts_with(parent)
 }
 
 struct ResolverEnv {

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS progress (
@@ -14,6 +14,12 @@ CREATE TABLE IF NOT EXISTS backfill_meta (
     v TEXT NOT NULL
 );
 ";
+
+pub struct EmbeddingVersion {
+    pub channel: String,
+    pub mtime: i64,
+    pub fingerprint: Option<Vec<u8>>,
+}
 
 pub struct BackfillJournal {
     conn: Connection,
@@ -30,6 +36,13 @@ impl BackfillJournal {
         conn.execute_batch(SCHEMA)
             .context("initializing backfill journal schema")?;
         ensure_mtime_column(&conn)?;
+        if !conn
+            .prepare("SELECT 1 FROM pragma_table_info('progress') WHERE name = 'fingerprint'")?
+            .exists([])?
+        {
+            // A missing fingerprint makes old rows stale on their first update.
+            conn.execute("ALTER TABLE progress ADD COLUMN fingerprint BLOB", [])?;
+        }
         Ok(Self { conn })
     }
 
@@ -39,35 +52,33 @@ impl BackfillJournal {
         channel: &str,
         embedded_at: i64,
         mtime: i64,
+        fingerprint: &[u8],
     ) -> Result<()> {
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO progress (doc_id, channel, embedded_at, mtime) \
-                 VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![doc_id, channel, embedded_at, mtime],
+                "INSERT OR REPLACE INTO progress (doc_id, channel, embedded_at, mtime, fingerprint) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![doc_id, channel, embedded_at, mtime, fingerprint],
             )
             .context("backfill journal: record progress")?;
         Ok(())
     }
 
-    /// True when the doc's embedding is already up to date: a journal
-    /// row exists for this channel with the SAME non-zero mtime. An
-    /// mtime of 0 means "unknown" (backfill hydration path) and never
-    /// counts as current, so unknown-staleness docs are re-embedded.
-    pub fn is_current(&self, doc_id: &str, channel: &str, mtime: i64) -> Result<bool> {
-        if mtime == 0 {
-            return Ok(false);
-        }
-        let recorded: Option<i64> = match self.conn.query_row(
-            "SELECT mtime FROM progress WHERE doc_id = ?1 AND channel = ?2",
-            rusqlite::params![doc_id, channel],
-            |row| row.get(0),
-        ) {
-            Ok(v) => Some(v),
-            Err(rusqlite::Error::QueryReturnedNoRows) => None,
-            Err(e) => return Err(e).context("backfill journal: is_current query"),
-        };
-        Ok(recorded == Some(mtime))
+    pub fn version(&self, doc_id: &str) -> Result<Option<EmbeddingVersion>> {
+        self.conn
+            .query_row(
+                "SELECT channel, mtime, fingerprint FROM progress WHERE doc_id = ?1",
+                [doc_id],
+                |row| {
+                    Ok(EmbeddingVersion {
+                        channel: row.get(0)?,
+                        mtime: row.get(1)?,
+                        fingerprint: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+            .context("backfill journal: reading embedding version")
     }
 
     pub fn forget(&mut self, doc_id: &str) -> Result<()> {
@@ -78,18 +89,6 @@ impl BackfillJournal {
             )
             .context("backfill journal: forget doc")?;
         Ok(())
-    }
-
-    pub fn was_embedded(&self, doc_id: &str, channel: &str) -> Result<bool> {
-        let n: i64 = self
-            .conn
-            .query_row(
-                "SELECT COUNT(*) FROM progress WHERE doc_id = ?1 AND channel = ?2",
-                rusqlite::params![doc_id, channel],
-                |row| row.get(0),
-            )
-            .context("backfill journal: was_embedded query")?;
-        Ok(n > 0)
     }
 
     pub fn meta_get(&self, key: &str) -> Result<Option<String>> {
@@ -116,8 +115,7 @@ impl BackfillJournal {
 }
 
 /// Adds the `mtime` column to journals created before staleness
-/// tracking existed. Rows migrated this way get mtime 0 ("unknown"),
-/// which `is_current` treats as stale — exactly the safe default.
+/// tracking existed. Rows migrated this way have an unknown version.
 fn ensure_mtime_column(conn: &Connection) -> Result<()> {
     let has_column = conn
         .prepare("SELECT 1 FROM pragma_table_info('progress') WHERE name = 'mtime'")

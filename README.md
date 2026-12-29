@@ -17,7 +17,8 @@
 
 Lixun is a local search launcher for Linux Wayland desktops. Press **Super+Space**
 to find an application, file, folder or email. Search by filename or by words
-inside a document. Press **Space** to preview a result and **Enter** to open it.
+inside a document. Press **Ctrl+Space** while typing or **Space** on a focused
+result to preview it. Press **Enter** to open it.
 The optional semantic worker can also find documents by meaning and photos by
 what they depict.
 
@@ -25,9 +26,9 @@ what they depict.
 
 ## Features
 
-- **Preview pane** — inspect before you open. Hit Space on any result to see
-  text, images, PDFs, code, email, office documents, or audio/video content in
-  an overlay. Lixun keeps the preview process available between queries.
+- **Preview pane** — inspect text, images, PDFs, code, email, office documents
+  and audio or video in a separate window or an optional overlay. Lixun keeps
+  the preview process available between queries.
 - **Semantic search** — combines full-text results with document and image
   embeddings. Photo queries can use English, Russian or Chinese descriptions.
   Install the optional worker and enable it in the configuration. See
@@ -44,11 +45,12 @@ what they depict.
 - **Calculator** — type `= sqrt(16) + pi` and get `7.1415…` at the top.
   Also unit, base, and percent conversions: `5km in mi`, `72F in C`,
   `1 GiB in MB`, `0xff`, `255 in hex`, `15% of 80`.
-- **Shell** — type `> ls -la` to spawn a terminal via `xdg-terminal-exec`.
+- **Shell** — type `> ls -la` and press **Enter** to run the command in a terminal.
 - **Keyword web searches** — declare `[[search.keyword]]` shortcuts
-  (`gh rust lifetimes` → GitHub search) and pick your `web_engine_url`
-  for the zero-results fallback. A browser opens only when you
-  explicitly activate the result.
+  (`gh rust lifetimes` → GitHub search). When an ordinary search across all
+  categories has no local results, the **Search the web** button uses
+  `web_engine_url`. The browser opens only when you activate a shortcut
+  result or the button.
 - **Command sources** — extend the launcher without recompiling: a
   `[[command_source]]` entry maps a query prefix (e.g. `pass `) to a
   local script whose JSON stdout becomes result rows (the
@@ -154,11 +156,10 @@ text/code/pdf/email/office/static-image content, but the av plugin
 cannot decode MP3/MP4/etc. and animated images silently render as
 blank paintables.
 
-**Optional (shell plugin):** `xdg-terminal-exec` — required by the
-`> cmd` shell trigger to spawn the user's terminal emulator. Reads
-`~/.config/xdg-terminals.list` (and `$TERMINAL`) to pick the right
-program. Without it, lixun falls back to `$TERMINAL` then `xterm`;
-if none of those resolve, the shell hit's spawn silently fails.
+**Optional (shell plugin)** — Lixun prefers `xdg-terminal-exec`, which
+reads `~/.config/xdg-terminals.list`. If it is unavailable, Lixun uses
+`$TERMINAL` or, when unset, `xterm`. The launcher shows an error if
+it cannot start the chosen terminal.
 
 **Optional (semantic search):** the worker uses ONNX Runtime and caches
 its models locally. See [Semantic search](#semantic-search).
@@ -259,9 +260,15 @@ reference for the config schema.
 
 ## Preview pane
 
-Press **Space** on a focused result to open the preview overlay. Closes on
-**Escape**, **Space**, or focus-loss. The preview process (`lixun-preview`)
-is spawned on-demand via Unix socket from the daemon; it selects a bundled preview plugin based on MIME type and file extension:
+Press **Space** on a focused result or **Ctrl+Space** in the search field.
+By default the desktop manages the preview window. Set `preview_placement = "overlay"`
+under `[gui]` to pin it to the right side of the screen. The launcher can hide
+temporarily when the windows overlap. Use the arrow keys to browse results.
+Press **Escape** or **Space** outside a preview text field to return to the
+launcher. **Super+Space** dismisses both windows.
+
+The daemon starts `lixun-preview` on demand. It chooses a format plugin
+based on the result's MIME type and file extension.
 
 - **text** — plain text files with syntax-aware line numbers
 - **image** — PNG, JPEG, WebP, GIF (static and animated), TIFF, BMP, SVG
@@ -334,7 +341,7 @@ lixun-cli impact set low --persist      # Persist to config.toml
 lixun-cli impact explain                # Show the current resource profile
 ```
 
-**Hot reload** (takes effect within 2 seconds):
+**Hot reload** applies OCR settings at the next worker tick. Explicit OCR values stay pinned.
 - `daemon_nice`, `ocr_jobs_per_tick`, `ocr_adaptive_throttle`,
   `ocr_nice_level`, `ocr_io_class_idle`, `ocr_worker_interval`
 
@@ -359,25 +366,28 @@ and systemd hard-cap recipes.
 ## Automatic OCR
 
 Scanned PDFs and bitmap images (`.png`, `.jpg`, `.tiff`, `.webp`, …)
-can be indexed by their text content via Tesseract. Off by default;
-enable under `[ocr]` in `~/.config/lixun/config.toml`:
+can be indexed by their text content via Tesseract. OCR is off by default.
+Enable it in `~/.config/lixun/config.toml`. The example shows the default
+High impact profile. Explicit OCR settings survive live profile changes.
 
 ```toml
 [ocr]
 enabled = true
-# languages: auto-derived from $LANG/$LC_ALL when omitted; fallback ["eng"]
+# Omit languages to use the detected Tesseract languages.
 # languages = ["eng", "rus", "chi_sim"]
-# max_pages_per_pdf = 20         # omit = unlimited (per-page timeout still applies)
-# min_image_side_px = 200        # pre-filter: skip anything smaller
+# max_pages_per_pdf = 20         # omit for unlimited pages
+# min_image_side_px = 200
 # timeout_secs = 30
-# worker_interval_secs = 60
-# jobs_per_tick = 10             # batch drain size per worker tick
+# worker_interval_secs = 1
+# jobs_per_tick = 100
+# adaptive_throttle = false
+# max_cpu_pressure_avg10 = 10.0
+# nice_level = 5
+# io_class_idle = false
 
-# Adaptive CPU throttle (Linux PSI, off by default):
-# adaptive_throttle    = true
-# max_cpu_pressure_avg10 = 10.0  # skip tick when /proc/pressure/cpu some avg10 exceeds this
-# nice_level           = 19
-# io_class_idle        = true    # ionice IDLE class on tesseract children
+[ocr.content_filter]
+# enabled = true
+# min_text_components = 30
 ```
 
 How it behaves:
@@ -393,9 +403,9 @@ How it behaves:
 - **Small-image pre-filter.** Images below `min_image_side_px` are
   skipped before enqueue — typical icons and thumbnails don't
   consume queue slots.
-- **Short-circuit on existing body.** If a document already has
-  body text indexed from a prior extraction, re-indexing won't
-  re-enqueue it; body is preserved across reindex.
+- **Reuse recognized text.** Reindexing reuses OCR results for an
+  unchanged file. Replacing the file invalidates the cached result.
+  Empty documents lose their previous text.
 - **Adaptive CPU throttle (Linux).** With `adaptive_throttle =
   true` the worker skips its tick while `/proc/pressure/cpu` shows
   sustained load, and spawns `tesseract` with `nice = nice_level`
@@ -525,14 +535,14 @@ Preview path (spawned on first Space, kept warm between queries):
 
 - **Daemon (`lixund`)** — owns the Tantivy writer, runs tick scheduler,
   watches filesystem via `notify`, serves IPC.
-- **GUI (`lixun-gui`)** — GTK4 window with `gtk4-layer-shell`, spawned on
-  demand by the daemon. Fully stateless; re-spawnable.
+- **GUI (`lixun-gui`)** — GTK4 window with `gtk4-layer-shell`, started on demand.
+  Hiding the launcher keeps the query, results and selection in memory.
+  Opening a result in an external application clears the session.
 - **CLI (`lixun-cli`)** — thin IPC client. Distributions may also install
   it as `lixun` for convenience.
-- **Preview (`lixun-preview`)** — reusable companion process spawned
-  by the daemon when the user presses Space on a focused result row.
-  Renders the hit in a second layer-shell overlay using a format plugin.
-  Closes on Escape, Space, or focus-loss; main window remains alive underneath.
+- **Preview (`lixun-preview`)** — companion process that renders the selected
+  result in a separate window or overlay using a format plugin. The process
+  stays available for 60 seconds after dismissal.
 - **Plugin registration** — `inventory::submit!` + anchor crate pattern
   used twice: once for source plugins (`lixun-plugin-bundle`) and once
   for preview format plugins (`lixun-preview-bundle`). Adding either:

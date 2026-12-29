@@ -3,30 +3,29 @@
 //!
 //! Each source instance declares its watched roots via `IndexerSource::watch_paths`.
 //! Events are routed to the instance whose watched root is the longest prefix of
-//! the event path. Per-instance 5s cooldown prevents dispatch storms from burst
-//! events. The actual event handling runs on `spawn_blocking` so source impls
-//! may do sync I/O without stalling the tokio runtime.
+//! the event path. Bound both batch size and latency. Each source finishes
+//! one batch before starting its next batch, even under continuous writes.
 
 use crate::registry::SourceRegistry;
 use crate::writer_sink::WriterSink;
 use anyhow::Result;
 use lixun_sources::source::{SourceContext, SourceEvent, SourceEventKind};
+use notify::event::{ModifyKind, RenameMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::time::Instant;
 
 const DEBOUNCE: Duration = Duration::from_millis(2000);
-const PER_INSTANCE_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_DELAY: Duration = Duration::from_secs(5);
 const EVENT_CHANNEL_CAP: usize = 1024;
 
 pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Result<()> {
     let mut route: HashMap<PathBuf, (usize, bool)> = HashMap::new();
     for (idx, inst) in registry.instances.iter().enumerate() {
-        if inst.source.kind() == "fs" {
-            continue;
-        }
         let ctx = SourceContext {
             instance_id: &inst.instance_id,
             state_dir: &inst.state_dir,
@@ -53,7 +52,8 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(EVENT_CHANNEL_CAP);
-    let mut watcher = create_event_watcher(tx)?;
+    let overflow = Arc::new(AtomicBool::new(false));
+    let mut watcher = create_event_watcher(tx, overflow.clone())?;
 
     let mut instances_watched: std::collections::HashSet<usize> = std::collections::HashSet::new();
     for (path, (idx, recursive)) in &route {
@@ -77,35 +77,20 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
         instances_watched.len()
     );
 
-    let mut last_dispatch: HashMap<usize, Instant> = HashMap::new();
-
-    loop {
-        let first = match rx.recv().await {
-            Some(e) => e,
-            None => break,
-        };
-        let mut batch = vec![first];
-        while let Ok(Some(e)) = tokio::time::timeout(DEBOUNCE, rx.recv()).await {
-            batch.push(e);
-        }
-
-        let per_instance = route_events(batch, &route);
-        for (idx, events) in per_instance {
-            let now = Instant::now();
-            let in_cooldown = last_dispatch
-                .get(&idx)
-                .map(|t| now.duration_since(*t) < PER_INSTANCE_COOLDOWN)
-                .unwrap_or(false);
-            if in_cooldown {
-                tracing::debug!(
-                    "plugin fs watcher: cooldown, skipping {} events for instance {}",
-                    events.len(),
-                    registry.instances[idx].instance_id
-                );
-                continue;
+    while let Some(first) = rx.recv().await {
+        let batch = drain_batch(first, &mut rx).await;
+        let rescan = overflow.swap(false, Ordering::AcqRel) || batch.iter().any(Event::need_rescan);
+        let mut per_instance = route_events(batch, &route);
+        if rescan {
+            tracing::warn!("plugin fs watcher: events lost, reconciling watched sources");
+            for &idx in &instances_watched {
+                if registry.instances[idx].source.reconcile_on_startup() {
+                    per_instance.entry(idx).or_default();
+                }
             }
-            last_dispatch.insert(idx, now);
-
+        }
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, events) in per_instance {
             let inst = &registry.instances[idx];
             let instance_id = inst.instance_id.clone();
             let state_dir = inst.state_dir.clone();
@@ -113,12 +98,17 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
             let sink = Arc::clone(&sink);
             let event_count = events.len();
 
-            tokio::task::spawn_blocking(move || {
+            tasks.spawn_blocking(move || {
                 let ctx = SourceContext {
                     instance_id: &instance_id,
                     state_dir: &state_dir,
                 };
-                if let Err(e) = source.on_fs_events(&ctx, &events, sink.as_ref()) {
+                let result = if rescan && source.reconcile_on_startup() {
+                    source.reindex_full(&ctx, sink.as_ref())
+                } else {
+                    source.on_fs_events(&ctx, &events, sink.as_ref())
+                };
+                if let Err(e) = result {
                     tracing::warn!(
                         "plugin fs watcher: on_fs_events({}, {} event(s)) failed: {}",
                         instance_id,
@@ -128,18 +118,36 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
                 }
             });
         }
+        while let Some(result) = tasks.join_next().await {
+            if let Err(e) = result {
+                tracing::warn!("plugin fs watcher: event handler failed: {e}");
+            }
+        }
     }
 
     Ok(())
+}
+
+async fn drain_batch(first: Event, rx: &mut tokio::sync::mpsc::Receiver<Event>) -> Vec<Event> {
+    let deadline = Instant::now() + MAX_DELAY;
+    let mut batch = vec![first];
+    while batch.len() < EVENT_CHANNEL_CAP && Instant::now() < deadline {
+        let until = deadline.min(Instant::now() + DEBOUNCE);
+        match tokio::time::timeout_at(until, rx.recv()).await {
+            Ok(Some(event)) => batch.push(event),
+            _ => break,
+        }
+    }
+    batch
 }
 
 fn map_notify_kind(event: &Event) -> SourceEventKind {
     match event.kind {
         EventKind::Create(_) => SourceEventKind::Created,
         EventKind::Remove(_) => SourceEventKind::Removed,
-        EventKind::Modify(notify::event::ModifyKind::Name(notify::event::RenameMode::Both))
-            if event.paths.len() == 2 =>
-        {
+        EventKind::Modify(ModifyKind::Name(RenameMode::From)) => SourceEventKind::Removed,
+        EventKind::Modify(ModifyKind::Name(RenameMode::To)) => SourceEventKind::Created,
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if event.paths.len() == 2 => {
             SourceEventKind::Renamed {
                 from: event.paths[0].clone(),
             }
@@ -156,6 +164,38 @@ fn longest_prefix_instance(route: &HashMap<PathBuf, (usize, bool)>, path: &Path)
         .map(|(_, (idx, _))| *idx)
 }
 
+// Split moves across roots so each owner receives only its own path.
+fn route_rename(
+    route: &HashMap<PathBuf, (usize, bool)>,
+    per_instance: &mut HashMap<usize, Vec<SourceEvent>>,
+    from: PathBuf,
+    to: &Path,
+) {
+    let old = longest_prefix_instance(route, &from);
+    let new = longest_prefix_instance(route, to);
+    if let Some(idx) = old
+        && old == new
+    {
+        per_instance.entry(idx).or_default().push(SourceEvent {
+            path: to.to_owned(),
+            kind: SourceEventKind::Renamed { from },
+        });
+        return;
+    }
+    if let Some(idx) = old {
+        per_instance.entry(idx).or_default().push(SourceEvent {
+            path: from,
+            kind: SourceEventKind::Removed,
+        });
+    }
+    if let Some(idx) = new {
+        per_instance.entry(idx).or_default().push(SourceEvent {
+            path: to.to_owned(),
+            kind: SourceEventKind::Created,
+        });
+    }
+}
+
 fn route_events(
     batch: Vec<Event>,
     route: &HashMap<PathBuf, (usize, bool)>,
@@ -163,10 +203,14 @@ fn route_events(
     let mut per_instance: HashMap<usize, Vec<SourceEvent>> = HashMap::new();
     for event in batch {
         let mapped_kind = map_notify_kind(&event);
-        for path in &event.paths {
-            if let Some(idx) = longest_prefix_instance(route, path) {
+        if let SourceEventKind::Renamed { from } = mapped_kind {
+            route_rename(route, &mut per_instance, from, &event.paths[1]);
+            continue;
+        }
+        for path in event.paths {
+            if let Some(idx) = longest_prefix_instance(route, &path) {
                 per_instance.entry(idx).or_default().push(SourceEvent {
-                    path: path.clone(),
+                    path,
                     kind: mapped_kind.clone(),
                 });
             }
@@ -177,26 +221,23 @@ fn route_events(
 
 fn create_event_watcher(
     tx_cb: tokio::sync::mpsc::Sender<Event>,
+    overflow: Arc<AtomicBool>,
 ) -> notify::Result<RecommendedWatcher> {
-    let dropped_cb = std::sync::atomic::AtomicU64::new(0);
     RecommendedWatcher::new(
         move |res: notify::Result<Event>| {
-            let event = match res {
-                Ok(event) => event,
-                Err(e) => {
-                    tracing::error!("plugin fs watcher error (events may be lost): {}", e);
+            match res {
+                Ok(event) if matches!(event.kind, EventKind::Access(_)) && !event.need_rescan() => {
                     return;
                 }
-            };
-            if let Err(tokio::sync::mpsc::error::TrySendError::Full(_)) = tx_cb.try_send(event) {
-                let prev = dropped_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if prev == 0 || prev.is_multiple_of(100) {
-                    tracing::warn!(
-                        "plugin fs watcher: event queue full (cap={}), dropping event (total dropped={})",
-                        EVENT_CHANNEL_CAP,
-                        prev + 1
-                    );
-                }
+                Ok(event) => match tx_cb.try_send(event) {
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    _ => return,
+                },
+                Err(e) => tracing::error!("plugin fs watcher error: {}", e),
+            }
+            // Wake a receiver that drained the queue just before the flag was set.
+            if !overflow.swap(true, Ordering::AcqRel) {
+                let _ = tx_cb.try_send(Event::new(EventKind::Other));
             }
         },
         Config::default(),
@@ -271,6 +312,41 @@ mod tests {
             SourceEventKind::Renamed { from } => assert_eq!(from, PathBuf::from("/old")),
             _ => panic!("expected Renamed"),
         }
+    }
+
+    #[test]
+    fn moves_are_delivered_once_to_each_owner() {
+        let route = HashMap::from([
+            (PathBuf::from("/a"), (0, true)),
+            (PathBuf::from("/b"), (1, true)),
+        ]);
+        let moved = |to: &str| {
+            Event::new(EventKind::Modify(ModifyKind::Name(RenameMode::Both)))
+                .add_path("/a/old".into())
+                .add_path(to.into())
+        };
+        let same = route_events(vec![moved("/a/new")], &route);
+        assert_eq!(same[&0].len(), 1);
+        assert_eq!(same[&0][0].path, Path::new("/a/new"));
+        assert!(matches!(same[&0][0].kind, SourceEventKind::Renamed { .. }));
+        let cross = route_events(vec![moved("/b/new")], &route);
+        assert!(matches!(cross[&0][0].kind, SourceEventKind::Removed));
+        assert!(matches!(cross[&1][0].kind, SourceEventKind::Created));
+    }
+
+    #[tokio::test]
+    async fn busy_stream_preserves_tail_for_next_batch() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(EVENT_CHANNEL_CAP);
+        for _ in 0..EVENT_CHANNEL_CAP {
+            tx.try_send(Event::new(EventKind::Any)).unwrap();
+        }
+        drop(tx);
+        assert_eq!(
+            drain_batch(Event::new(EventKind::Any), &mut rx).await.len(),
+            EVENT_CHANNEL_CAP
+        );
+        let tail = rx.recv().await.unwrap();
+        assert_eq!(drain_batch(tail, &mut rx).await.len(), 1);
     }
 
     #[test]

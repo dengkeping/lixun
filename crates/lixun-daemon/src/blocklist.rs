@@ -11,12 +11,18 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct Blocklist {
     // BTreeSet so `list()` is stable-sorted for the CLI without an
     // extra sort pass.
-    docs: BTreeSet<String>,
+    docs: Arc<BTreeSet<String>>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredBlocklist<T> {
+    docs: T,
 }
 
 impl Blocklist {
@@ -30,17 +36,21 @@ impl Blocklist {
             return Self::default();
         }
         match std::fs::read_to_string(&path) {
-            Ok(content) => match serde_json::from_str::<Blocklist>(&content) {
-                Ok(list) => list,
-                Err(e) => {
-                    tracing::warn!(
-                        "blocklist: failed to parse {:?}: {}; starting empty",
-                        path,
-                        e
-                    );
-                    Self::default()
+            Ok(content) => {
+                match serde_json::from_str::<StoredBlocklist<BTreeSet<String>>>(&content) {
+                    Ok(list) => Self {
+                        docs: Arc::new(list.docs),
+                    },
+                    Err(e) => {
+                        tracing::warn!(
+                            "blocklist: failed to parse {:?}: {}; starting empty",
+                            path,
+                            e
+                        );
+                        Self::default()
+                    }
                 }
-            },
+            }
             Err(e) => {
                 tracing::warn!(
                     "blocklist: failed to read {:?}: {}; starting empty",
@@ -58,7 +68,9 @@ impl Blocklist {
         std::fs::create_dir_all(state_dir)?;
         let final_path = state_dir.join("blocklist.json");
         let tmp_path = state_dir.join("blocklist.json.tmp");
-        let content = serde_json::to_string_pretty(self)?;
+        let content = serde_json::to_string_pretty(&StoredBlocklist {
+            docs: self.docs.as_ref(),
+        })?;
         std::fs::write(&tmp_path, content)?;
         std::fs::rename(&tmp_path, &final_path)?;
         Ok(())
@@ -66,10 +78,13 @@ impl Blocklist {
 
     /// Add or remove one doc id. Returns `true` when the set changed.
     pub fn set_hidden(&mut self, doc_id: &str, hidden: bool) -> bool {
+        if self.contains(doc_id) == hidden {
+            return false;
+        }
         if hidden {
-            self.docs.insert(doc_id.to_string())
+            Arc::make_mut(&mut self.docs).insert(doc_id.to_string())
         } else {
-            self.docs.remove(doc_id)
+            Arc::make_mut(&mut self.docs).remove(doc_id)
         }
     }
 
@@ -79,6 +94,11 @@ impl Blocklist {
 
     pub fn is_empty(&self) -> bool {
         self.docs.is_empty()
+    }
+
+    /// A query keeps a consistent snapshot without locking across an await.
+    pub fn snapshot(&self) -> Arc<BTreeSet<String>> {
+        Arc::clone(&self.docs)
     }
 
     /// All blocklisted ids, sorted.
@@ -95,12 +115,17 @@ mod tests {
     #[test]
     fn set_hidden_and_contains() {
         let mut b = Blocklist::default();
-        assert!(b.is_empty());
+        let original = b.snapshot();
+        assert!(original.is_empty());
         assert!(b.set_hidden("fs:/tmp/a", true));
+        assert!(original.is_empty());
+        let hidden = b.snapshot();
         assert!(!b.set_hidden("fs:/tmp/a", true), "second insert is a no-op");
+        assert!(Arc::ptr_eq(&hidden, &b.snapshot()));
         assert!(b.contains("fs:/tmp/a"));
         assert!(!b.contains("fs:/tmp/b"));
         assert!(b.set_hidden("fs:/tmp/a", false));
+        assert!(hidden.contains("fs:/tmp/a"));
         assert!(
             !b.set_hidden("fs:/tmp/a", false),
             "second remove is a no-op"

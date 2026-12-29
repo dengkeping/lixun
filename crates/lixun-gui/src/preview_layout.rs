@@ -1,24 +1,9 @@
 //! Pure geometry for the preview-mode launcher slide.
 //!
-//! While preview mode is active the launcher slides out of the
-//! preview's way; on preview exit the exact pre-slide position is
-//! restored (`LauncherController::set_preview_mode_active`). Where
-//! it slides depends on `[gui] preview_placement`:
-//!
-//! * [`SlideMode::WindowManaged`] (`"window"`, the default — also
-//!   the runtime fallback when `"overlay"` is configured but the
-//!   compositor lacks layer-shell): the preview is a normal
-//!   WM-managed xdg-toplevel whose position the client cannot know,
-//!   so the launcher simply tucks against the LEFT screen edge —
-//!   with the typical centered WM placement that minimises the
-//!   initial overlap, and any residue is user-recoverable by
-//!   dragging the preview.
-//! * [`SlideMode::OverlayColumn`] (`"overlay"` with layer-shell):
-//!   the preview process maps a surface on the same `Overlay` layer
-//!   as the launcher, anchored to the RIGHT monitor edge with a
-//!   small margin (see `lixun-preview-bin`'s window setup), and the
-//!   launcher centers itself in the remaining LEFT column so both
-//!   surfaces are fully visible side by side.
+//! Only a right-anchored overlay preview has a known placement. When
+//! there is room, the launcher centers in the column beside it and
+//! restores its original anchors and margins when preview ends.
+//! A window-managed preview leaves the launcher at its user's position.
 //!
 //! Everything here is integer math on logical pixels, kept free of
 //! GTK types so it stays unit-testable headlessly. The constants
@@ -53,18 +38,13 @@ pub(crate) const LAUNCHER_MIN_WIDTH: i32 = 480;
 /// left column before we consider the side-by-side layout viable.
 pub(crate) const LAUNCHER_COLUMN_GAP: i32 = 16;
 
-/// Margin from the left screen edge the launcher keeps in
-/// [`SlideMode::WindowManaged`] preview mode.
-pub(crate) const WINDOW_MODE_EDGE_MARGIN: i32 = 16;
-
 /// Which slide target applies while preview mode is active. Resolved
 /// once at window build from `[gui] preview_placement` and runtime
 /// layer-shell support (`build_window`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SlideMode {
     /// `preview_placement = "window"` (default), or `"overlay"`
-    /// without runtime layer-shell support: the WM owns the preview's
-    /// placement, so the launcher tucks against the left edge.
+    /// without runtime layer-shell support: preserve the launcher's position.
     WindowManaged,
     /// `preview_placement = "overlay"` with layer-shell support: the
     /// preview anchors to the right edge on the Overlay layer and the
@@ -120,37 +100,19 @@ pub(crate) fn launcher_fits_column(column_w: i32, launcher_w: i32) -> bool {
 /// The `Edge::Left` margin the launcher slides to while preview mode
 /// is active, or `None` when it should not slide at all.
 ///
-/// * [`SlideMode::WindowManaged`]: always the fixed
-///   [`WINDOW_MODE_EDGE_MARGIN`] left-edge tuck — the WM places the
-///   preview, so there is nothing to fit against and the slide never
-///   needs skipping (only degenerate measurements bail).
-/// * [`SlideMode::OverlayColumn`]: centered within the left column
-///   beside a `preview_w` wide right-anchored preview — or `None`
-///   when the column is too narrow and the slide must be skipped
-///   (the preview process then soft-hides the launcher instead; it
-///   applies the same fits predicate).
+/// Window-managed previews never move the launcher. For a right-anchored
+/// overlay, center the launcher in the left column when both windows fit.
 pub(crate) fn slide_left_margin(
     mode: SlideMode,
     monitor_w: i32,
     launcher_w: i32,
     preview_w: i32,
 ) -> Option<i32> {
-    if monitor_w <= 0 || launcher_w <= 0 {
+    if mode == SlideMode::WindowManaged || monitor_w <= 0 || launcher_w <= 0 || preview_w <= 0 {
         return None;
     }
-    match mode {
-        SlideMode::WindowManaged => Some(WINDOW_MODE_EDGE_MARGIN),
-        SlideMode::OverlayColumn => {
-            if preview_w <= 0 {
-                return None;
-            }
-            let column_w = left_column_width(monitor_w, preview_w);
-            if !launcher_fits_column(column_w, launcher_w) {
-                return None;
-            }
-            Some(((column_w - launcher_w) / 2).max(0))
-        }
-    }
+    let column_w = left_column_width(monitor_w, preview_w);
+    launcher_fits_column(column_w, launcher_w).then(|| (column_w - launcher_w) / 2)
 }
 
 #[cfg(test)]
@@ -266,33 +228,13 @@ mod tests {
     }
 
     #[test]
-    fn window_slide_is_the_left_edge_tuck() {
-        // WM-managed preview: fixed left-edge margin, independent of
-        // preview width — even a "too narrow" overlay column slides.
-        assert_eq!(
-            slide_left_margin(SlideMode::WindowManaged, 1920, 720, 960),
-            Some(WINDOW_MODE_EDGE_MARGIN)
-        );
-        assert_eq!(
-            slide_left_margin(SlideMode::WindowManaged, 1366, 720, 683),
-            Some(WINDOW_MODE_EDGE_MARGIN)
-        );
-        // Unknown/degenerate preview width is irrelevant in this mode.
-        assert_eq!(
-            slide_left_margin(SlideMode::WindowManaged, 1920, 720, 0),
-            Some(WINDOW_MODE_EDGE_MARGIN)
-        );
-    }
-
-    #[test]
-    fn window_slide_rejects_degenerate_monitor_or_launcher() {
-        assert_eq!(
-            slide_left_margin(SlideMode::WindowManaged, 0, 720, 960),
-            None
-        );
-        assert_eq!(
-            slide_left_margin(SlideMode::WindowManaged, 1920, 0, 960),
-            None
-        );
+    fn window_preview_preserves_launcher_position_on_every_monitor_size() {
+        for (monitor, launcher, preview) in [(1366, 720, 683), (1920, 720, 960), (3840, 720, 1400)]
+        {
+            assert_eq!(
+                slide_left_margin(SlideMode::WindowManaged, monitor, launcher, preview),
+                None
+            );
+        }
     }
 }

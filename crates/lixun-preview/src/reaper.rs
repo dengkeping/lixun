@@ -59,9 +59,9 @@ struct ReaperState {
 /// launcher has usually hidden itself, so the status bar cannot carry
 /// the message — the drain in `window.rs` raises a desktop
 /// notification instead.
-pub(crate) struct LaunchFailure {
-    pub(crate) program: String,
-    pub(crate) code: Option<i32>,
+pub struct LaunchFailure {
+    pub program: String,
+    pub code: Option<i32>,
 }
 
 static FAILURE_TX: OnceLock<async_channel::Sender<LaunchFailure>> = OnceLock::new();
@@ -79,7 +79,7 @@ fn failure_tx() -> &'static async_channel::Sender<LaunchFailure> {
 /// `async_channel` boundary used by `icons::icon_ready_rx`: the GTK
 /// main loop drains this and turns each event into a desktop
 /// notification.
-pub(crate) fn failure_rx() -> async_channel::Receiver<LaunchFailure> {
+pub fn failure_rx() -> async_channel::Receiver<LaunchFailure> {
     let _ = failure_tx();
     FAILURE_RX
         .get()
@@ -97,7 +97,7 @@ fn reaper() -> &'static Arc<ReaperState> {
         });
         let worker = Arc::clone(&state);
         thread::Builder::new()
-            .name("lixun-gui-reaper".into())
+            .name("lixun-reaper".into())
             .spawn(move || reaper_loop(worker))
             .expect("spawn reaper thread");
         state
@@ -142,10 +142,13 @@ fn reaper_loop(state: Arc<ReaperState>) {
                     code = ?status.code(),
                     "reaper: launched child exited non-zero — the action likely failed to open"
                 );
-                let _ = failure_tx().send_blocking(LaunchFailure {
-                    program: tracked.program.clone(),
-                    code: status.code(),
-                });
+                // Preview processes have no notification consumer.
+                if let Some(tx) = FAILURE_TX.get() {
+                    let _ = tx.try_send(LaunchFailure {
+                        program: tracked.program.clone(),
+                        code: status.code(),
+                    });
+                }
                 false
             }
             Ok(Some(_status)) => false, // exited cleanly, reaped

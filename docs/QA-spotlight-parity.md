@@ -42,7 +42,7 @@ Walk through:
 - [ ] **SC-1** (hotkey) — configure compositor to bind Super+Space → `lixun toggle`; press → window appears
 - [ ] **SC-8** (drag-out) — select a File row, drag onto Desktop/Files; file copies
 - [ ] **SC-9** (right-click menu) — right-click File row; popover shows Open/Reveal/Copy path/Quick Look/Get Info
-- [ ] **SC-10** (Space Quick Look) — select File row, press Space; gnome-sushi or xdg-open launches
+- [ ] **SC-10** (Space Quick Look) — focus a file row and press Space. The built-in preview opens. Escape returns to the same result. Reopen the preview with Ctrl+Space from the search field and press Super+Space. Both windows should stay hidden.
 - [ ] **SC-11** (Ctrl+1..4) — press Ctrl+1 (Apps chip); list narrows to apps
 - [ ] **SC-12** (Ctrl+↓) — in mixed list, Ctrl+↓ jumps to first row of next category
 - [ ] **SC-13** (↑ history) — with empty entry, press ↑; last queries appear; Enter on one replaces entry text
@@ -50,7 +50,7 @@ Walk through:
 - [ ] **SC-15** (draggable) — drag top of window; moves; close + reopen → remembered position
 - [ ] **SC-16** (visible selection + focus ring) — arrow up/down; row highlights with blue bar; Tab → focus ring
 - [ ] **SC-17** (loading spinner) — type slowly; brief spinner in status bar during fetch
-- [ ] **SC-18** (empty state) — type "zzzzzzzz"; status shows "No results for 'zzzzzzzz' — Search the web"
+- [ ] **SC-18** (empty state) — after indexing finishes, type an unmatched query under All. The status shows “No local results” and a “Search the web” button. Pressing Enter on a keyboard layout suggestion retries locally.
 - [ ] **SC-GUI-HERO** (Top Hit renders as row 0, activates with Enter by default) —
       restart daemon fresh (`systemctl --user restart lixund`).
       1. Open launcher (Super+Space). Type `firefox`. Expected: row 0 shows Firefox with a
@@ -65,8 +65,8 @@ Walk through:
       4. Type `firefox`, then press Down once. Expected: selection cursor moves to row 1;
          row 0 keeps `.lixun-top-hit-hero` styling (hero visual stays) while row 1 gains
          `.lixun-top-hit` (selection cursor).
-      5. Edit query to `zzzzz` (no matches). Expected: results list empty, status bar shows
-         "No results"; no row has hero styling.
+      5. Edit the query to `zzzzz` (no matches). Expect “No local results” and no
+         hero styling. A keyboard layout suggestion may appear.
       6. Edit query back to `firefox`. Expected: row 0 is Firefox with hero styling; selection
          snaps back to row 0 (override cleared by query-text-change).
       7. Type `fo`, select doc X, press Enter; re-open launcher and type `fo` again. Expected:

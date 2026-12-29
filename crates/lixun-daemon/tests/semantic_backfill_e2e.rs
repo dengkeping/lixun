@@ -8,9 +8,7 @@
 //!
 //! Wall-time budget: ≤ 5 min on a clean fastembed cache (model
 //! download dominates first run); a few seconds on warm cache.
-//! Requires the worker binary at `target/release/lixun-semantic-worker`
-//! — Phase 1's tests already build it; this file panics with a
-//! clear message if it is missing.
+//! Set `LIXUN_TEST_WORKER_BINARY` to select a build, or build the release worker.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -31,6 +29,9 @@ const UNIQUE_DOC_ID: &str = "doc-zephyr";
 const UNIQUE_PHRASE: &str = "The quick zephyr jumps over a lazy zebra near a dusty xylophone";
 
 fn worker_bin() -> PathBuf {
+    if let Some(path) = std::env::var_os("LIXUN_TEST_WORKER_BINARY") {
+        return PathBuf::from(path);
+    }
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
     let workspace_root = Path::new(manifest_dir)
         .parent()
@@ -235,23 +236,55 @@ async fn backfill_e2e_completes_and_search_recovers_unique_doc() {
 
     let ann = source.ann_handle().expect("stub provides ann_handle");
 
-    /* The worker embeds asynchronously after start_backfill returns;
-    poll the ANN until the unique doc appears in the top-3 or the
-    deadline fires. flush_ms is 2s in SemanticConfig::default(),
-    so the first hit should land within ~5s after the last submit. */
-    let deadline = Instant::now() + Duration::from_secs(120);
-    loop {
-        if Instant::now() >= deadline {
-            panic!("unique doc never appeared in top-3 for query '{UNIQUE_PHRASE}'");
+    // Require a populated result set even for absence checks. A disconnected
+    // worker must not pass a deletion assertion by returning an empty page.
+    let wait_for_hit = |present: bool| {
+        let ann = ann.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(120);
+            loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for unique hit present={present}"
+                );
+                let hits = timeout(Duration::from_secs(15), ann.search_text(UNIQUE_PHRASE, 3))
+                    .await
+                    .expect("ANN search hung")
+                    .expect("ANN search returned Err");
+                if !hits.is_empty() && hits.iter().any(|h| h.doc_id == UNIQUE_DOC_ID) == present {
+                    return;
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
         }
-        let hits = timeout(Duration::from_secs(15), ann.search_text(UNIQUE_PHRASE, 3))
-            .await
-            .expect("ANN search hung")
-            .expect("ANN search returned Err");
-        if hits.iter().any(|h| h.doc_id == UNIQUE_DOC_ID) {
-            supervisor.abort();
-            return;
+    };
+    wait_for_hit(true).await;
+    let broadcaster = source.broadcaster().unwrap();
+    let send = |generation, body: Option<&str>, delete: bool| {
+        let broadcaster = broadcaster.clone();
+        let mut batch = lixun_mutation::MutationBatch {
+            generation,
+            ..Default::default()
+        };
+        if delete {
+            batch.deletes.push(UNIQUE_DOC_ID.into());
+        } else {
+            batch.upserts.push(lixun_mutation::UpsertedDoc {
+                doc_id: UNIQUE_DOC_ID.into(),
+                source_instance: "mock".into(),
+                mtime: 0,
+                mime: None,
+                body: body.map(str::to_owned),
+            });
         }
-        sleep(Duration::from_millis(500)).await;
-    }
+        tokio::task::spawn_blocking(move || broadcaster.broadcast(&batch))
+    };
+    send(1, None, false).await.unwrap();
+    wait_for_hit(false).await;
+    send(2, None, true).await.unwrap();
+    send(3, Some(UNIQUE_PHRASE), false).await.unwrap();
+    wait_for_hit(true).await;
+    send(4, None, true).await.unwrap();
+    wait_for_hit(false).await;
+    supervisor.abort();
 }

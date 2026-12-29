@@ -602,15 +602,9 @@ async fn main() -> Result<()> {
         }
     }
 
-    /* Order matters. The embed-worker thread parks on `rx.recv()`
-    and only returns once every `EmbedJob` Sender is dropped — so
-    we must drop both `embed_tx` (held by this scope) and the
-    `WorkerHandle` (which owns the original Sender) before the
-    process can exit cleanly. Spawned ANN/backfill tasks also
-    hold `reply_tx` clones; ignore them and bound the writer wait
-    so a stuck task can't keep the binary alive. */
+    // Join the embedding thread so a final partial batch reaches the store.
     drop(embed_tx);
-    drop(worker_handle);
+    worker_handle.shutdown().await?;
     drop(ipc_doc_store);
     drop(ann);
     drop(reply_tx);

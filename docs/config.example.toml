@@ -258,16 +258,12 @@ global_toggle = "Super+space"
 #             your compositor/WM: freely draggable, tileable, and
 #             targetable by window rules (match app-id
 #             "app.lixun.preview"; title "Lixun Preview").
-#             Tradeoff: the launcher is a compositor-overlay
-#             surface, so it always stacks ABOVE the preview where
-#             the two overlap — while a preview is open the launcher
-#             tucks against the left screen edge to stay out of the
-#             way, and you can drag the preview anywhere.
-#             On monitors too narrow for launcher + preview to fit
-#             side by side at all (laptops), the launcher hides
-#             itself while the preview is open — arrow keys still
-#             scrub results, Escape brings the launcher back.
-#             Shrink preview_width_percent to keep both visible.
+#             The launcher stays in place. On the same monitor, it
+#             hides if its bounds overlap a centered preview of the
+#             measured size. Wayland leaves the actual position to the
+#             compositor, so this estimate can differ for a dragged or
+#             tiled preview. Arrow keys still navigate results, and
+#             Escape restores the launcher.
 #   "overlay" — the preview joins the launcher's compositor-overlay
 #             layer, pinned beside it at the right screen edge:
 #             a fixed side-by-side layout, not draggable.
@@ -505,11 +501,8 @@ max_file_size_mb = 200
 # ───────────────────────────────────────────────────────────────────
 # Web search
 # ───────────────────────────────────────────────────────────────────
-# The zero-results fallback ("Search the web" button, Enter on an
-# empty result list, and the selectable web-search row) opens this
-# URL in your default browser. `{query}` is replaced with the
-# URL-encoded query. A browser is only ever opened on explicit
-# activation — nothing is fetched while you type.
+# Activating “Search the web” opens this URL in your default browser.
+# The launcher replaces `{query}` with the URL-encoded search text.
 [search]
 # web_engine_url = "https://duckduckgo.com/?q={query}"
 
@@ -595,16 +588,19 @@ max_file_size_mb = 200
 # idle-gated tick task drains a persistent queue at
 # ~/.local/state/lixun/ocr-queue.db. Survives daemon restarts.
 #
-# All keys are optional; defaults shown below.
+# Defaults below correspond to the High impact profile. An explicit
+# interval, batch size, throttle, nice level or I/O class stays pinned
+# when the active profile changes, including when switching to battery.
 [ocr]
 # enabled = false
-# languages: empty = auto-derive from $LANG / $LC_ALL, fallback ["eng"].
+# Omit languages to use all detected Tesseract languages.
 # languages = ["eng", "rus"]
 # max_pages_per_pdf: omit key = unlimited. Per-page timeout still applies.
 # max_pages_per_pdf = 20
 # min_image_side_px = 200
 # timeout_secs = 30
-# worker_interval_secs = 60
+# worker_interval_secs = 1
+# jobs_per_tick = 100
 
 # Adaptive CPU throttle (Linux only, OFF by default). When
 # adaptive_throttle = true: (a) skip the OCR tick while
@@ -613,8 +609,13 @@ max_file_size_mb = 200
 # to also run tesseract with the IDLE ioprio class.
 # adaptive_throttle = false
 # max_cpu_pressure_avg10 = 10.0
-# nice_level = 19
+# nice_level = 5
 # io_class_idle = false
+
+# Skip images with too few text-like components before running Tesseract.
+[ocr.content_filter]
+# enabled = true
+# min_text_components = 30
 
 # -----------------------------------------------------------------------------
 # [semantic] — dense-vector hybrid retrieval: text embeddings plus

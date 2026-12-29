@@ -30,7 +30,21 @@ pub(super) fn wire_search(
     state.borrow_mut().worker = Some(worker);
 
     wire_result_pump(scroll, session, canvas, bar, Rc::clone(&state), rx);
-    wire_bar_signals(scroll, canvas, bar, Rc::clone(&state), session);
+    wire_bar_signals(scroll, canvas, bar, state, session);
+    let view_weak = view.downgrade();
+    bar.connect_closure(
+        "close-requested",
+        false,
+        glib::closure_local!(move |bar: PdfSearchBar| {
+            // Clearing the entry emits query-changed, which invalidates the
+            // worker generation and clears the highlights in one place.
+            bar.clear_query();
+            bar.set_visible(false);
+            if let Some(view) = view_weak.upgrade() {
+                view.grab_focus();
+            }
+        }),
+    );
     wire_search_keys(view, canvas, bar);
 }
 
@@ -193,33 +207,6 @@ fn wire_bar_signals(
             }),
         );
     }
-    {
-        let canvas_weak = canvas.downgrade();
-        let bar_weak = bar.downgrade();
-        let state = Rc::clone(&state);
-        bar.connect_closure(
-            "close-requested",
-            false,
-            glib::closure_local!(move |_b: PdfSearchBar| {
-                let Some(canvas) = canvas_weak.upgrade() else {
-                    return;
-                };
-                let Some(bar) = bar_weak.upgrade() else {
-                    return;
-                };
-                let mut s = state.borrow_mut();
-                s.query.generation = s.query.generation.saturating_add(1);
-                s.query.query.clear();
-                s.query.results.clear();
-                s.query.total_matches = 0;
-                s.query.finished_pages = 0;
-                s.query.current = None;
-                canvas.clear_search_results();
-                bar.clear_query();
-                bar.set_visible(false);
-            }),
-        );
-    }
 }
 
 fn advance(
@@ -279,7 +266,8 @@ fn scroll_to_match(
 
 fn wire_search_keys(view: &PdfView, canvas: &PdfCanvas, bar: &PdfSearchBar) {
     let key = gtk::EventControllerKey::new();
-    key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // The page-number and search entries handle Escape at their own focus.
+    key.set_propagation_phase(gtk::PropagationPhase::Bubble);
     let canvas_weak = canvas.downgrade();
     let bar_weak = bar.downgrade();
     key.connect_key_pressed(move |_c, keyval, _code, state| {
