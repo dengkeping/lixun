@@ -177,25 +177,82 @@ struct SearchPicker {
 }
 
 impl SearchPicker {
-    fn populate(&self, dir: &Path, pop: &gtk::Popover, content: &gtk::Box, error: &gtk::Label) {
-        let dir = dir.to_path_buf();
-        let picker = self.clone();
-        let pop = pop.downgrade();
-        let content = content.clone();
-        let error = error.clone();
-        glib::spawn_future_local(async move {
-            let source = dir.clone();
-            let rows = crate::run_io(move || list(&source)).await;
-            let Some(pop) = pop.upgrade() else { return };
-            match rows {
-                Ok(searches) => {
-                    for search in searches {
-                        content.append(&picker.row(&dir, &pop, &search));
-                    }
-                }
-                Err(e) => error.set_text(&e.to_string()),
+    // Assemble all rows before mapping. Resizing a mapped Wayland popup
+    // can dismiss it and send its keyboard input to the launcher.
+    fn show(
+        &self,
+        dir: PathBuf,
+        rows: Result<Vec<SavedSearch>>,
+        category: Option<Category>,
+        open: Rc<std::cell::Cell<u32>>,
+    ) {
+        let entry = &self.entry;
+        let pop = gtk::Popover::new();
+        pop.set_widget_name("saved-searches");
+        pop.set_parent(entry);
+        let open_count = open;
+        open_count.set(open_count.get() + 1);
+        pop.connect_closed(move |p| {
+            open_count.set(open_count.get().saturating_sub(1));
+            p.unparent();
+        });
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        let name = gtk::Entry::builder()
+            .placeholder_text("Name this search")
+            .build();
+        let submit = gtk::Button::with_label("Save current search");
+        let snapshot = self
+            .visits
+            .last
+            .borrow()
+            .as_ref()
+            .filter(|(e, _)| *e == self.epoch.load(Ordering::SeqCst))
+            .map(|(_, ids)| ids.clone());
+        submit.set_sensitive(!entry.text().trim().is_empty() && snapshot.is_some());
+        let save_button = submit.downgrade();
+        name.connect_activate(move |_| {
+            if let Some(button) = save_button.upgrade()
+                && button.is_sensitive()
+            {
+                button.emit_clicked();
             }
         });
+        let focus = name.downgrade();
+        content.append(&name);
+        content.append(&submit);
+        let error = gtk::Label::new(None);
+        content.append(&error);
+        match rows {
+            Ok(searches) => {
+                for search in searches {
+                    content.append(&self.row(&dir, &pop, &search));
+                }
+            }
+            Err(e) => error.set_text(&e.to_string()),
+        }
+        let search = entry.text().to_string();
+        let popup = pop.downgrade();
+        submit.connect_clicked(move |button| {
+            let record = SavedSearch {
+                name: name.text().trim().into(),
+                query: search.clone(),
+                category,
+                seen: snapshot.clone(),
+            };
+            button.set_sensitive(false);
+            glib::spawn_future_local(save_and_close(
+                dir.clone(),
+                record,
+                popup.clone(),
+                button.downgrade(),
+                error.clone(),
+            ));
+        });
+        pop.set_child(Some(&content));
+        pop.popup();
+        if let Some(name) = focus.upgrade() {
+            name.grab_focus();
+        }
     }
 
     fn row(&self, dir: &Path, pop: &gtk::Popover, search: &SavedSearch) -> gtk::Box {
@@ -275,71 +332,28 @@ pub(crate) fn install(
     let action = gtk::gio::SimpleAction::new("saved-searches", None);
     let picker = SearchPicker {
         chips,
-        entry: entry.clone(),
-        epoch: epoch.clone(),
-        visits: visits.clone(),
+        entry,
+        epoch,
+        visits,
     };
+    let loading = Rc::new(std::cell::Cell::new(false));
     action.connect_activate(move |_, _| {
-        let pop = gtk::Popover::new();
-        pop.set_widget_name("saved-searches");
-        pop.set_parent(&entry);
-        let open_count = open.clone();
-        open_count.set(open_count.get() + 1);
-        pop.connect_closed(move |p| {
-            open_count.set(open_count.get().saturating_sub(1));
-            p.unparent();
-        });
-        let content = gtk::Box::new(gtk::Orientation::Vertical, 4);
-        let name = gtk::Entry::builder()
-            .placeholder_text("Name this search")
-            .build();
-        let submit = gtk::Button::with_label("Save current search");
-        let snapshot = visits
-            .last
-            .borrow()
-            .as_ref()
-            .filter(|(e, _)| *e == epoch.load(Ordering::SeqCst))
-            .map(|(_, ids)| ids.clone());
-        submit.set_sensitive(!entry.text().trim().is_empty() && snapshot.is_some());
-        let save_button = submit.downgrade();
-        name.connect_activate(move |_| {
-            if let Some(button) = save_button.upgrade()
-                && button.is_sensitive()
-            {
-                button.emit_clicked();
+        if loading.replace(true) {
+            return;
+        }
+        let loading = loading.clone();
+        let picker = picker.clone();
+        let dir = dir.clone();
+        let open = open.clone();
+        let category = category.clone();
+        glib::spawn_future_local(async move {
+            let source = dir.clone();
+            let rows = crate::run_io(move || list(&source)).await;
+            loading.set(false);
+            if picker.entry.is_mapped() {
+                picker.show(dir, rows, category.get(), open);
             }
         });
-        let focus = name.downgrade();
-        content.append(&name);
-        content.append(&submit);
-        let error = gtk::Label::new(None);
-        content.append(&error);
-        picker.populate(&dir, &pop, &content, &error);
-        let search = entry.text().to_string();
-        let category = category.get();
-        let dir = dir.clone();
-        let popup = pop.downgrade();
-        submit.connect_clicked(move |button| {
-            let record = SavedSearch {
-                name: name.text().trim().into(),
-                query: search.clone(),
-                category,
-                seen: snapshot.clone(),
-            };
-            button.set_sensitive(false);
-            glib::spawn_future_local(save_and_close(
-                dir.clone(),
-                record,
-                popup.clone(),
-                button.downgrade(),
-                error.clone(),
-            ));
-        });
-        pop.set_child(Some(&content));
-        pop.popup();
-        if let Some(name) = focus.upgrade() {
-            name.grab_focus();
-        }
     });
     app.add_action(&action);
     result

@@ -112,7 +112,10 @@ pub(crate) fn slide_left_margin(
         return None;
     }
     let column_w = left_column_width(monitor_w, preview_w);
-    launcher_fits_column(column_w, launcher_w).then(|| (column_w - launcher_w) / 2)
+    if !launcher_fits_column(column_w, launcher_w) {
+        return None;
+    }
+    Some((column_w - launcher_w) / 2)
 }
 
 #[cfg(test)]

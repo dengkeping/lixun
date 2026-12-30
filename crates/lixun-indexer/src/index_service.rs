@@ -782,10 +782,7 @@ fn discard_removed_document(doc: &Document, prefixes: &HashSet<String>) -> bool 
         .modified()
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
-    if !mtime.is_some_and(|t| t.as_secs() as i64 == doc.mtime) || meta.len() != doc.size {
-        return true;
-    }
-    false
+    mtime.is_none_or(|t| t.as_secs() as i64 != doc.mtime) || meta.len() != doc.size
 }
 
 fn collect_subtree_ids(
