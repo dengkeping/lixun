@@ -7,7 +7,7 @@ tar -xzf /input/source.tar.gz -C /build
 cd "/build/lixun-$GITHUB_SHA"
 
 if [[ $TARGET == arch ]]; then
-    pacman -Syu --noconfirm --needed rust clang cmake protobuf gtk4 gtk4-layer-shell \
+    pacman -Syu --noconfirm --needed rust clang cmake protobuf gcc-libs gtk4 gtk4-layer-shell \
         poppler-glib libheif openssl pkgconf tesseract tesseract-data-eng xdg-utils
     useradd --create-home builder
     sum=$(sha256sum /input/source.tar.gz | cut -d' ' -f1)
@@ -37,7 +37,7 @@ else
     curl --fail --silent --show-error --location --proto '=https' https://sh.rustup.rs -o /tmp/rustup-init.sh
     sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain stable --no-modify-path
     export PATH="/root/.cargo/bin:$PATH"
-    cp -r packaging/debian debian
+    cp -R packaging/debian debian
     case "$TARGET" in
         debian13) revision=deb13; suite=trixie ;;
         ubuntu26.04) revision=ubuntu26.04; suite=resolute ;;
