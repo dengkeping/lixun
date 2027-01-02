@@ -35,9 +35,12 @@ pub(crate) fn activate_hit(
             action
         }
     };
+    let query = crate::private_session::selection_query(entry);
     match dispatch_action(action, entry, status) {
         Ok(true) => {
-            crate::ipc::dispatch_click_pair(&hit.id.0, entry.text().as_str());
+            if let Some(query) = query {
+                crate::ipc::dispatch_click_pair(&hit.id.0, &query);
+            }
             let _ = entry.activate_action("app.clear-and-hide-launcher", None);
         }
         Ok(false) => {}
@@ -68,8 +71,10 @@ fn dispatch_action(
         } => {
             let entry = entry.clone();
             let original_query = entry.text();
+            let buffer = entry.buffer();
             run_and_capture_async(cmdline, working_dir.as_deref(), move |output| {
                 if entry.is_mapped()
+                    && entry.buffer() == buffer
                     && entry.text() == original_query
                     && let Some(output) = output
                 {

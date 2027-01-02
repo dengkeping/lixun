@@ -7,7 +7,7 @@ pub use factory::MaildirFactory;
 use anyhow::Result;
 use lixun_core::{
     Action, Category, DocId, Document, ExtraFieldValue, PluginFieldSpec, PluginFieldType,
-    PluginValue, RowMenuDef, RowMenuItem, RowMenuVerb, TextTokenizer,
+    PluginValue, RelationKeys, RowMenuDef, RowMenuItem, RowMenuVerb, TextTokenizer,
 };
 use lixun_sources::source::{
     IndexerSource, Mutation, MutationSink, SourceContext, SourceEvent, SourceEventKind, WatchSpec,
@@ -184,6 +184,10 @@ impl MaildirSource {
 
         Ok(Some(Document {
             id: DocId(doc_id),
+            relations: RelationKeys {
+                identity: message_identity(&message_id),
+                ..Default::default()
+            },
             category: Category::Mail,
             title: subject.clone(),
             subtitle: from.clone(),
@@ -247,6 +251,23 @@ fn message_text(part: &mailparse::ParsedMail<'_>) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+/// Only dot-atom Message-IDs are shared across stores. Local keys are
+/// mailbox-specific and the local part of a Message-ID is case-sensitive.
+fn message_identity(id: &str) -> Option<String> {
+    let (local, domain) = id.split_once('@')?;
+    let valid_atom = |atom: &str| {
+        !atom.is_empty()
+            && atom
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b))
+    };
+    local
+        .split('.')
+        .chain(domain.split('.'))
+        .all(valid_atom)
+        .then(|| format!("mid:{local}@{}", domain.to_ascii_lowercase()))
+}
+
 fn strip_angle_brackets(s: &str) -> String {
     let t = s.trim();
     if t.len() >= 2 && t.starts_with('<') && t.ends_with('>') {
@@ -261,6 +282,10 @@ fn maildir_doc_id_for(path: &Path) -> String {
 }
 
 impl IndexerSource for MaildirSource {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> &'static str {
         "maildir"
     }
@@ -414,6 +439,24 @@ mod tests {
     const BASIC_EML: &str = "From: alice@example.com\r\nTo: bob@example.com, carol@example.com\r\nSubject: Weekly sync\r\nMessage-ID: <week-1@example.com>\r\n\r\nSee you tomorrow.\r\n";
 
     #[test]
+    fn message_identity_preserves_local_case_and_rejects_invalid_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = MaildirSource::new(vec![tmp.path().to_owned()], vec![]);
+        for (value, expected) in [
+            ("<Part.A+1@EXAMPLE.COM>", Some("mid:Part.A+1@example.com")),
+            ("<42>", None),
+            ("<a@b> <c@d>", None),
+            ("<a..b@domain>", None),
+            ("<a@domain", None),
+        ] {
+            let message = format!("Message-ID: {value}\r\n\r\nBody");
+            let path = write_message(&tmp.path().join("cur"), "example:2,S", &message);
+            let doc = source.parse_message(tmp.path(), &path).unwrap().unwrap();
+            assert_eq!(doc.relations.identity.as_deref(), expected, "{value}");
+        }
+    }
+
+    #[test]
     fn nested_mail_prefers_plain_text_skips_attachments_and_copies_subject() {
         let tmp = tempfile::tempdir().unwrap();
         let path = write_message(
@@ -453,18 +496,23 @@ mod tests {
         let source = MaildirSource::new(vec![tmp.path().to_owned()], vec![]);
         let doc = source.parse_message(tmp.path(), &path).unwrap().unwrap();
         assert_eq!(doc.body.unwrap().trim(), "Visible");
+        assert!(doc.relations.identity.is_none());
         assert!(doc.mtime > 0);
     }
 
     #[test]
     fn offline_root_preserves_instance() {
         let tmp = tempfile::tempdir().unwrap();
-        let source = MaildirSource::new(vec![tmp.path().join("offline")], vec![]);
+        let online = tmp.path().join("online");
+        write_message(&online.join("cur"), "1.M.host:2,S", BASIC_EML);
+        let source = MaildirSource::new(vec![online, tmp.path().join("offline")], vec![]);
         let ctx = SourceContext {
             instance_id: "inbox",
             state_dir: tmp.path(),
         };
         let sink = CaptureSink(Mutex::new(Vec::new()));
+        assert!(source.supports_sync());
+        assert!(source.sync(&ctx, &sink).is_err());
         assert!(source.reindex_full(&ctx, &sink).is_err());
         assert!(sink.0.lock().unwrap().is_empty());
     }
@@ -492,8 +540,8 @@ mod tests {
             "expected DeleteSourceInstance + 1 UpsertMany"
         );
         assert!(matches!(
-            mutations[0],
-            Mutation::DeleteSourceInstance { .. }
+            &mutations[0],
+            Mutation::DeleteSourceInstance { instance_id } if instance_id == ctx.instance_id
         ));
         let Mutation::UpsertMany(docs) = &mutations[1] else {
             panic!("expected UpsertMany");
@@ -501,6 +549,10 @@ mod tests {
         assert_eq!(docs.len(), 1);
         let doc = &docs[0];
         assert_eq!(doc.title, "Weekly sync");
+        assert_eq!(
+            doc.relations.identity.as_deref(),
+            Some("mid:week-1@example.com")
+        );
         assert_eq!(doc.sender.as_deref(), Some("alice@example.com"));
         assert_eq!(doc.source_instance, "personal-mail");
         assert!(doc.extra.iter().any(|v| v.field == "maildir_folder"

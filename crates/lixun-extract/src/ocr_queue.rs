@@ -33,10 +33,13 @@
 //! are lost; the index's next pass will re-enqueue OCR candidates.
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Number of attempts after which the OCR worker stops retrying a job.
+pub const OCR_MAX_ATTEMPTS: u32 = 3;
 
 /// Aggregate queue metrics. `total == pending + failed` by
 /// construction; both sub-counts are surfaced independently because
@@ -66,7 +69,35 @@ pub struct OcrQueueRow {
     pub last_error: Option<String>,
 }
 
+#[cfg(unix)]
+fn filetime_secs(md: &std::fs::Metadata) -> i64 {
+    use std::os::unix::fs::MetadataExt;
+    md.mtime()
+}
+
+#[cfg(not(unix))]
+fn filetime_secs(md: &std::fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
 impl OcrQueueRow {
+    /// Use the worker's version check for diagnostics too. Legacy jobs have
+    /// second precision, new jobs can distinguish replacements within a second.
+    pub fn matches_file(&self, md: &std::fs::Metadata) -> bool {
+        md.len() == self.size
+            && filetime_secs(md) == self.mtime
+            && self.mtime_nanos.is_none_or(|expected| {
+                md.modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .is_some_and(|time| time.subsec_nanos() == expected)
+            })
+    }
+
     /// Construct a fresh row with `attempts = 0`, `last_error = None`,
     /// and `enqueued_at` set to the current wall-clock second.
     /// Callers supplying historical timestamps (e.g. migration code)
@@ -98,6 +129,26 @@ impl OcrQueueRow {
             last_error: None,
         }
     }
+}
+
+/// Look up a single job, including exhausted attempts. Diagnostics must
+/// neither create a queue nor run migrations or corruption recovery.
+pub fn inspect_job(path: &Path, doc_id: &str) -> Result<Option<OcrQueueRow>> {
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(Duration::from_millis(250))?;
+    let sql = if conn.column_exists(None, "ocr_queue", "mtime_nanos")? {
+        "SELECT doc_id, path, mtime, size, ext, enqueued_at, attempts, last_error, mtime_nanos
+         FROM ocr_queue WHERE doc_id = ?1"
+    } else {
+        "SELECT doc_id, path, mtime, size, ext, enqueued_at, attempts, last_error, NULL
+         FROM ocr_queue WHERE doc_id = ?1"
+    };
+    conn.query_row(sql, [doc_id], row_from_sql)
+        .optional()
+        .context("ocr queue: inspecting job failed")
 }
 
 /// Persistent OCR job queue.
@@ -659,8 +710,38 @@ mod tests {
     }
 
     #[test]
-    fn migrate_existing_queue_without_losing_jobs() {
-        let conn = Connection::open_in_memory().unwrap();
+    fn inspection_does_not_create_or_repair_a_queue() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ocr-queue.db");
+        assert_eq!(inspect_job(&path, "scan").unwrap(), None);
+        assert!(!path.exists());
+
+        let invalid = b"invalid database";
+        fs::write(&path, invalid).unwrap();
+        assert!(inspect_job(&path, "scan").is_err());
+        assert_eq!(fs::read(&path).unwrap(), invalid);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn inspection_includes_exhausted_jobs_without_changing_the_queue() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ocr-queue.db");
+        let queue = OcrQueue::open(path.clone()).unwrap();
+        let mut row = sample_row("scan");
+        row.mtime_nanos = Some(123);
+        row.attempts = OCR_MAX_ATTEMPTS;
+        row.last_error = Some("timeout".into());
+        queue.enqueue(row.clone()).unwrap();
+        queue.enqueue(sample_row("other")).unwrap();
+        let before = fs::read(&path).unwrap();
+        assert_eq!(inspect_job(&path, "missing").unwrap(), None);
+        assert_eq!(inspect_job(&path, "scan").unwrap(), Some(row));
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(queue.len().unwrap(), 2);
+    }
+
+    fn setup_legacy_queue(conn: &Connection) {
         conn.execute_batch(
             "CREATE TABLE ocr_queue(
             doc_id TEXT PRIMARY KEY, path TEXT, mtime INTEGER, size INTEGER,
@@ -668,6 +749,24 @@ mod tests {
             INSERT INTO ocr_queue VALUES ('scan','/scan.png',10,100,'png',1,1,NULL);",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn inspection_reads_legacy_jobs_without_migration() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ocr-queue.db");
+        setup_legacy_queue(&Connection::open(&path).unwrap());
+        let before = fs::read(&path).unwrap();
+        let job = inspect_job(&path, "scan").unwrap().unwrap();
+        assert_eq!(job.mtime_nanos, None);
+        assert_eq!(job.attempts, 1);
+        assert_eq!(fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn migrate_existing_queue_without_losing_jobs() {
+        let conn = Connection::open_in_memory().unwrap();
+        setup_legacy_queue(&conn);
         let q = OcrQueue::from_connection(conn).unwrap();
         let row = q.peek_next(3).unwrap().unwrap();
         assert_eq!(row.mtime_nanos, None);

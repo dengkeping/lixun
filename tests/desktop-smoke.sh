@@ -26,6 +26,19 @@ export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman GDK_B
 export XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway LIBGL_ALWAYS_SOFTWARE=1 GSK_RENDERER=cairo
 mkdir -p "$HOME" "$XDG_CONFIG_HOME/lixun" "$profile/docs"
 cp "$fixture" "$profile/docs/display-fixture.pdf"
+touch "$profile/docs/quietfixture.txt" "$profile/docs/regularfixture.txt"
+printf 'shared header\npreviousrevision\nlast line\n' > "$profile/docs/report.txt"
+printf 'shared header\ncurrentrevision\nlast line\n' > "$profile/docs/report-v2.txt"
+printf 'Original survey data\n' > "$profile/docs/surveyentry.txt"
+cp "$profile/docs/surveyentry.txt" "$profile/docs/surveyduplicate.txt"
+# Confirm both activations without opening a real desktop application.
+mkdir "$profile/bin"
+cat > "$profile/bin/xdg-open" <<'OPEN'
+#!/bin/sh
+echo "$1" >> "$XDG_STATE_HOME/launches"
+OPEN
+chmod +x "$profile/bin/xdg-open"
+export PATH="$profile/bin:$PATH"
 printf 'Layout fixture\n' > "$profile/docs/привет.txt"
 cat > "$XDG_CONFIG_HOME/lixun/config.toml" <<EOF
 [core]
@@ -114,3 +127,137 @@ opener=$!
 wtype -s 300 -M ctrl -k a -m ctrl -d 20 display-fixture -s 1350 -k Tab -k Tab -k Return -s 550 -k End -M ctrl -k c -m ctrl -s 300
 wait "$opener"
 [[ "$(timeout 3 wl-paste -n)" == "$profile/docs/привет-new.txt" ]]
+
+# Enter private mode from a populated launcher. The next opening should
+# record ordinary selections again. Both files must actually launch.
+lixun-cli show
+wtype -s 500 -M ctrl -M shift -k p -m shift -m ctrl -s 500 -d 25 quietfixture -s 800 \
+    -M ctrl -M shift -k w -m shift -m ctrl -s 500 -k Return -s 500
+grep -Fxq "$profile/docs/quietfixture.txt" "$XDG_STATE_HOME/launches"
+[[ ! -e "$XDG_STATE_HOME/lixun/work-sessions.json" ]]
+# Compare indexed revisions, return to the related list and open the
+# selected version. The comparison and activation stay in the private session.
+lixun-cli show
+wtype -s 500 -M ctrl -M shift -k p -m shift -m ctrl -s 500 -d 25 previousrevision -s 900 \
+    -M ctrl -M shift -k r -m shift -m ctrl -s 850 -k c -s 800 \
+    -M ctrl -k a -m ctrl -M ctrl -k c -m ctrl -s 350 -k Escape -s 350 -k Return -s 500
+grep -Fxq "$profile/docs/report-v2.txt" "$XDG_STATE_HOME/launches"
+diff=$(timeout 3 wl-paste -n)
+grep -Fxq -- '- previousrevision' <<< "$diff"
+grep -Fxq -- '+ currentrevision' <<< "$diff"
+lixun-cli show
+wtype -s 500 -d 25 regularfixture -s 800 -k Return -s 500
+grep -Fxq "$profile/docs/regularfixture.txt" "$XDG_STATE_HOME/launches"
+kill "$daemon"
+wait "$daemon"
+daemon=
+for store in queries query_latch frecency; do
+    file="$XDG_STATE_HOME/lixun/$store.json"
+    grep -Fq regularfixture "$file"
+    if grep -Eq 'quietfixture|previousrevision|report-v2\.txt' "$file"; then
+        echo "Private selection leaked into $store" >&2
+        exit 1
+    fi
+done
+
+# Reopen the persisted profile and verify what the launcher can retrieve.
+lixund >> "$profile/daemon.log" 2>&1 &
+daemon=$!
+python - <<'PYTHON'
+import os
+from pathlib import Path
+import runpy
+
+helpers = runpy.run_path("tests/daemon-regressions.py")
+rpc = helpers["rpc_client"](Path(os.environ["XDG_RUNTIME_DIR"]))
+helpers["until"](lambda: "Status" in rpc("Status"))
+history = rpc({"SearchHistory": {"limit": 10}})["Queries"]
+assert "regularfixture" in history and "quietfixture" not in history, history
+recent = helpers["until"](lambda: rpc({"Recents": {"limit": 10}})["Recents"]["hits"])
+titles = [hit["title"] for hit in recent]
+assert "regularfixture.txt" in titles and "quietfixture.txt" not in titles, titles
+PYTHON
+
+# Keep one virtual keyboard attached while the menu action opens the dialog.
+use_forget_dialog() {
+    local opener
+    lixun-cli show
+    (sleep .8; gapplication action app.lixun.gui forget-history) &
+    opener=$!
+    wtype -s 1850 "$@"
+    wait "$opener"
+}
+
+history_counts() {
+    python - <<'PYTHON'
+import os
+from pathlib import Path
+import runpy
+
+rpc = runpy.run_path("tests/daemon-regressions.py")["rpc_client"](Path(os.environ["XDG_RUNTIME_DIR"]))
+summary = rpc({"PreviewHistory": {"period": "All"}})["HistoryPreview"]
+print(summary["queries"], summary["clicks"], summary["associations"])
+PYTHON
+}
+
+before=$(history_counts)
+read -r queries clicks associations <<< "$before"
+(( queries > 0 && clicks > 0 && associations > 0 ))
+use_forget_dialog -k Escape -s 500
+[[ "$(history_counts)" == "$before" ]]
+
+# Select the last 24 hours, then move past Cancel to the destructive action.
+use_forget_dialog -k Right -s 450 -k Tab -k Tab -s 500 -k Return -s 950
+[[ "$(history_counts)" == "0 0 0" ]]
+python - "$XDG_STATE_HOME/lixun/saved-searches" <<'PYTHON'
+import json, pathlib, sys
+records = [json.loads(f.read_text()) for f in pathlib.Path(sys.argv[1]).glob("*.json")]
+assert any(r["name"] == "Layout fixture" and r["query"] == "привет" for r in records), records
+PYTHON
+
+# Clearing from another client also invalidates an open history list.
+python - <<'PYTHON'
+import os
+from pathlib import Path
+import runpy
+
+rpc = runpy.run_path("tests/daemon-regressions.py")["rpc_client"](Path(os.environ["XDG_RUNTIME_DIR"]))
+assert rpc({"RecordQuery": {"q": "cachefixture"}}) == "Ok"
+PYTHON
+lixun-cli show
+(
+    sleep 1.7
+    [[ "$(timeout 3 wl-paste -n)" == cachefixture ]]
+    wl-copy -n sentinel
+    lixun-cli forget --period all --apply
+) &
+forgetter=$!
+wtype -s 700 -k Up -s 580 -M ctrl -k c -m ctrl -s 1650 -M ctrl -k c -m ctrl -s 600
+wait "$forgetter"
+[[ "$(timeout 3 wl-paste -n)" == sentinel ]]
+[[ "$(history_counts)" == "0 0 0" ]]
+
+# Create a session from the first result, add a second from another search
+# and restore both together. Count only launches from this interaction.
+lixun-cli hide
+lixun-cli show
+: > "$XDG_STATE_HOME/launches"
+wtype -s 600 -M ctrl -k a -m ctrl -d 20 previousrevision -s 800 \
+    -M ctrl -M shift -k w -m shift -m ctrl -s 850 -d 25 Fieldwork -s 150 -k Return -s 950 \
+    -k Escape -s 250 -k Escape -s 250 -M ctrl -k a -m ctrl -d 20 currentrevision -s 850 \
+    -M ctrl -M shift -k w -m shift -m ctrl -s 850 -k a -s 950 -M ctrl -k Return -m ctrl -s 850
+[[ "$(lixun-cli sessions show Fieldwork | grep -c $'\tready\t')" -eq 2 ]]
+[[ "$(wc -l < "$XDG_STATE_HOME/launches")" -eq 2 ]]
+grep -Fxq "$profile/docs/report.txt" "$XDG_STATE_HOME/launches"
+grep -Fxq "$profile/docs/report-v2.txt" "$XDG_STATE_HOME/launches"
+
+# Inspect suggestions, return without adding, then accept the exact copy.
+# Neither reviewing a suggestion nor adding it should launch a document.
+lixun-cli sessions add Fieldwork "$profile/docs/surveyentry.txt"
+lixun-cli show
+wtype -s 600 -M ctrl -M shift -k w -m shift -m ctrl -s 850 -k Return -s 850 \
+    -k s -s 850 -k Escape -s 350 -k s -s 850 -k Return -s 950
+session=$(lixun-cli sessions show Fieldwork)
+[[ "$(grep -c $'\tready\t' <<< "$session")" -eq 4 ]]
+grep -Fq 'surveyduplicate.txt' <<< "$session"
+[[ "$(wc -l < "$XDG_STATE_HOME/launches")" -eq 2 ]]

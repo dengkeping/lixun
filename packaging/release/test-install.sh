@@ -23,6 +23,15 @@ useradd --create-home tester
 runuser -u tester -- bash -eu -o pipefail <<'SMOKE'
 export XDG_RUNTIME_DIR="$HOME/run"
 mkdir -m700 "$XDG_RUNTIME_DIR" "$HOME/corpus" -p "$HOME/.config/lixun"
+check_completion() {
+    local expected
+    expected=$(lixun-cli completions "$1")
+    [[ -n "$expected" && "$expected" == "$(< "$2")" ]]
+}
+check_completion bash /usr/share/bash-completion/completions/lixun-cli
+check_completion zsh /usr/share/zsh/site-functions/_lixun-cli
+check_completion fish /usr/share/fish/vendor_completions.d/lixun-cli.fish
+bash -n /usr/share/bash-completion/completions/lixun-cli
 cat > "$HOME/.config/lixun/config.toml" <<CONFIG
 [core]
 roots = ["$HOME/corpus"]

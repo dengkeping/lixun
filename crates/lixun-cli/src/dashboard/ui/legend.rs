@@ -12,10 +12,14 @@ use crate::dashboard::app::{App, FocusedWidget, InputMode, WidgetMode};
 
 pub fn render_legend(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
-        .borders(Borders::ALL)
+        .borders(if area.height >= 3 {
+            Borders::ALL
+        } else {
+            Borders::NONE
+        })
         .border_style(Style::default().fg(Color::DarkGray));
 
-    let shortcuts = if app.log_filter_editing {
+    let mut shortcuts = if app.log_filter_editing {
         vec![
             Span::styled(
                 "FILTER EDIT: ",
@@ -99,6 +103,13 @@ pub fn render_legend(frame: &mut Frame, area: Rect, app: &App) {
         }
     };
 
+    shortcuts.splice(
+        0..0,
+        [
+            Span::styled("F2", Style::default().fg(Color::Yellow)),
+            Span::raw(" Sources | "),
+        ],
+    );
     let paragraph = Paragraph::new(Line::from(shortcuts))
         .block(block)
         .style(Style::default().fg(Color::White));

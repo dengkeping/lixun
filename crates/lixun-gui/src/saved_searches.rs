@@ -92,6 +92,11 @@ fn record_visit(path: &Path, ids: &BTreeSet<String>) -> Result<ChangeSet> {
 }
 
 impl Visits {
+    pub(crate) fn clear(&self) {
+        self.requested.take();
+        self.last.take();
+    }
+
     pub(crate) fn pending(&self, epoch: u64) -> bool {
         self.requested
             .borrow()
@@ -330,6 +335,12 @@ pub(crate) fn install(
     let dir = state.join("saved-searches");
     let entry = entry.clone();
     let action = gtk::gio::SimpleAction::new("saved-searches", None);
+    let saved_action = action.downgrade();
+    entry.connect_input_hints_notify(move |entry| {
+        if let Some(action) = saved_action.upgrade() {
+            action.set_enabled(!crate::private_session::active(entry));
+        }
+    });
     let picker = SearchPicker {
         chips,
         entry,
@@ -346,11 +357,12 @@ pub(crate) fn install(
         let dir = dir.clone();
         let open = open.clone();
         let category = category.clone();
+        let buffer = picker.entry.buffer();
         glib::spawn_future_local(async move {
             let source = dir.clone();
             let rows = crate::run_io(move || list(&source)).await;
             loading.set(false);
-            if picker.entry.is_mapped() {
+            if picker.entry.is_mapped() && picker.entry.buffer() == buffer {
                 picker.show(dir, rows, category.get(), open);
             }
         });

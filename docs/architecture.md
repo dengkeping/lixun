@@ -131,7 +131,7 @@ Results are merged via **Reciprocal Rank Fusion (RRF)** with k=60, the industry 
 │  Storage:                                                                    │
 │  • Path: ~/.local/state/lixun/index/                                         │
 │  • Size: 300-700 MB for 350k documents                                       │
-│  • INDEX_VERSION: 10 (enforces rebuild on schema change)                     │
+│  • INDEX_VERSION: 13 (enforces rebuild on schema change)                     │
 │                                                                               │
 └───────────────────────────────────────────────────────────────────────────────┘
 

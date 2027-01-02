@@ -129,6 +129,21 @@ pub fn can_launch(action: &Action) -> bool {
 
 /// Start a generic external action and reap any child owned by this process.
 pub fn launch_action(action: &Action) -> Result<()> {
+    launch(action, None)
+}
+
+/// A session can only reopen document targets. Validate an embedded
+/// payload again on the same bytes that will be written to the temp file.
+pub fn launch_document(action: &Action, payload_digest: Option<&str>) -> Result<()> {
+    anyhow::ensure!(lixun_core::can_reopen(action), "Cannot reopen this action");
+    anyhow::ensure!(
+        !matches!(action, Action::OpenEmbedded { .. }) || payload_digest.is_some(),
+        "Missing document identity"
+    );
+    launch(action, payload_digest)
+}
+
+fn launch(action: &Action, payload_digest: Option<&str>) -> Result<()> {
     match action {
         Action::Launch {
             exec,
@@ -168,12 +183,13 @@ pub fn launch_action(action: &Action) -> Result<()> {
             encoding,
             suggested_filename,
         } => {
-            let target = lixun_core::embedded::extract_embedded_to_temp(
+            let target = lixun_core::embedded::extract_checked(
                 container,
                 *byte_offset,
                 *length,
                 encoding,
                 suggested_filename,
+                payload_digest,
             )?;
             let mut builder = xdg_open_command(&target);
             spawn_reaped(&mut builder)?;

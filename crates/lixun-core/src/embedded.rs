@@ -101,7 +101,56 @@ pub fn extract_embedded_to_temp(
     encoding: &str,
     suggested_filename: &str,
 ) -> Result<std::path::PathBuf> {
+    extract_checked(
+        container,
+        byte_offset,
+        length,
+        encoding,
+        suggested_filename,
+        None,
+    )
+}
+
+/// Read a single region and check its decoded content when it was
+/// identified at indexing time. Stale offsets must never open another item.
+pub fn read_region(
+    container: &std::path::Path,
+    byte_offset: u64,
+    length: u64,
+    encoding: &str,
+    expected: Option<&str>,
+) -> Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(container)?;
+    let meta = f.metadata()?;
+    anyhow::ensure!(
+        meta.is_file()
+            && byte_offset
+                .checked_add(length)
+                .is_some_and(|end| end <= meta.len()),
+        "Embedded document is unavailable"
+    );
+    f.seek(SeekFrom::Start(byte_offset))?;
+    let mut raw = vec![0u8; usize::try_from(length)?];
+    f.read_exact(&mut raw)?;
+    let decoded = decode_transfer_encoding(&raw, encoding)?;
+    if let Some(digest) = expected {
+        anyhow::ensure!(
+            crate::RelationKeys::content_digest(&decoded).as_deref() == Some(digest),
+            "Embedded document changed. Refresh its source."
+        );
+    }
+    Ok(decoded)
+}
+
+pub fn extract_checked(
+    container: &std::path::Path,
+    byte_offset: u64,
+    length: u64,
+    encoding: &str,
+    suggested_filename: &str,
+    expected: Option<&str>,
+) -> Result<std::path::PathBuf> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
     let xdg_dir_str = std::env::var("XDG_RUNTIME_DIR").ok();
@@ -113,12 +162,7 @@ pub fn extract_embedded_to_temp(
 
     sweep_stale_extractions(&dir, std::time::Duration::from_secs(600));
 
-    let mut f = std::fs::File::open(container)?;
-    f.seek(SeekFrom::Start(byte_offset))?;
-    let mut raw = vec![0u8; length as usize];
-    f.read_exact(&mut raw)?;
-
-    let decoded = decode_transfer_encoding(&raw, encoding)?;
+    let decoded = read_region(container, byte_offset, length, encoding, expected)?;
     let safe = sanitize_filename(suggested_filename);
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

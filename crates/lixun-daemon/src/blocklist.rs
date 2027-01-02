@@ -31,35 +31,23 @@ impl Blocklist {
     /// than propagating the parse error (matches the frecency store's
     /// degradation contract).
     pub fn load(state_dir: &Path) -> Self {
-        let path = state_dir.join("blocklist.json");
-        if !path.exists() {
-            return Self::default();
-        }
-        match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                match serde_json::from_str::<StoredBlocklist<BTreeSet<String>>>(&content) {
-                    Ok(list) => Self {
-                        docs: Arc::new(list.docs),
-                    },
-                    Err(e) => {
-                        tracing::warn!(
-                            "blocklist: failed to parse {:?}: {}; starting empty",
-                            path,
-                            e
-                        );
-                        Self::default()
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "blocklist: failed to read {:?}: {}; starting empty",
-                    path,
-                    e
-                );
-                Self::default()
-            }
-        }
+        Self::try_load(state_dir).unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read blocklist, starting empty");
+            Self::default()
+        })
+    }
+
+    /// Diagnostics distinguish a missing list from an unreadable one.
+    pub fn try_load(state_dir: &Path) -> Result<Self> {
+        let bytes = match std::fs::read(state_dir.join("blocklist.json")) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        let list: StoredBlocklist<BTreeSet<String>> = serde_json::from_slice(&bytes)?;
+        Ok(Self {
+            docs: Arc::new(list.docs),
+        })
     }
 
     /// Atomic write: serialize to `blocklist.json.tmp`, then rename
@@ -173,6 +161,7 @@ mod tests {
     fn load_corrupt_file_is_empty() {
         let dir = tempdir().expect("tempdir");
         std::fs::write(dir.path().join("blocklist.json"), "not json").unwrap();
+        assert!(Blocklist::try_load(dir.path()).is_err());
         assert!(Blocklist::load(dir.path()).is_empty());
     }
 }

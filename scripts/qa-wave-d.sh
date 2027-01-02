@@ -15,8 +15,10 @@ cargo test --locked -p lixun-daemon --test semantic_supervisor --test semantic_b
 LIXUN_TEST_REAL_TESSERACT=1 cargo test --locked -p lixun-extract real_tesseract_reads_hello_fixture -- --ignored
 xvfb-run -a env DBUS_SESSION_BUS_ADDRESS=unix:path=/dev/null GDK_BACKEND=x11 GSK_RENDERER=cairo cargo test --locked -p lixun-preview-pdf -- --ignored --test-threads=1
 
+# Drain Cargo's output before selecting the executable so its final
+# build-finished message cannot hit a closed pipe under pipefail.
 socket_tests=$(cargo test --locked -p lixun-daemon --test cancellation --no-run --message-format=json |
-    python -c 'import json,sys; print(next(row["executable"] for row in map(json.loads,sys.stdin) if row.get("executable") and row["target"]["name"]=="cancellation"))')
+    python -c 'import json,sys; print(next(row["executable"] for row in map(json.loads,sys.stdin.readlines()) if row.get("executable") and row["target"]["name"]=="cancellation"))')
 python tests/search-quality/upgrade.py --bin target/release
 python tests/daemon-regressions.py --binaries target/release --socket-tests "$socket_tests"
 

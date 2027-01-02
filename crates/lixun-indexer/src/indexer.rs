@@ -7,8 +7,8 @@ use lixun_sources::manifest::Manifest;
 use lixun_sources::source::{Mutation as SourceMutation, MutationSink, SourceContext};
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::index_service::{IndexMutationTx, Mutation, SearchHandle};
 use crate::registry::{SourceInstance, SourceRegistry};
@@ -28,56 +28,145 @@ pub async fn reindex_full(
     state_dir: &Path,
     indexed_ids: HashSet<String>,
 ) -> Result<ReindexOutcome> {
-    let mut manifest = Manifest::load(state_dir);
-    manifest.include_indexed_paths(&indexed_ids);
-    drop(indexed_ids);
-    let (fs_count, manifest, deleted, policy) = {
-        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<Vec<Document>>(2);
-        let fs_source = config.build_fs_source()?;
-        let policy = Box::new(fs_source.path_policy());
-        let runtime = tokio::runtime::Handle::current();
-        let walk_task = tokio::task::spawn_blocking(move || -> Result<_> {
-            let deleted =
-                fs_source.index_incremental_batched(&mut manifest, &HashSet::new(), |docs| {
-                    runtime
-                        .block_on(batch_tx.send(docs))
-                        .map_err(|_| anyhow::anyhow!("reindex consumer closed"))
-                })?;
-            Ok((manifest, deleted))
-        });
-
-        let mut fs_count = 0usize;
-        while let Some(batch) = batch_rx.recv().await {
-            fs_count += batch.len();
-            mutation_tx.send(Mutation::UpsertMany(batch)).await?;
-            // Backpressure only: wait for the writer to ingest the batch,
-            // not for a commit — barrier() here would clamp throughput to
-            // one batch per COMMIT_MIN_INTERVAL while extractors sit idle.
-            mutation_tx.applied().await?;
-        }
-        let (manifest, deleted) = walk_task.await??;
-        (fs_count, manifest, deleted, policy)
-    };
-
-    mutation_tx
-        .send(Mutation::ReconcileFiles(deleted, policy))
-        .await?;
+    let fs_count = registry
+        .file_activity()
+        .track(index_files(
+            mutation_tx,
+            config,
+            state_dir,
+            indexed_ids,
+            FileScan::Full,
+        ))
+        .await
+        .or_else(allow_offline_roots)?;
     let other_count =
         reindex_non_fs_from_registry(mutation_tx, registry, ReindexReason::Manual).await?;
-    mutation_tx.commit_now().await?;
-    manifest.save_checked(state_dir)?;
-
     tracing::info!(
         "Full reindex: {} fs docs, {} other docs, manifest rebuilt",
         fs_count,
         other_count
     );
-
     Ok(ReindexOutcome {
         total_docs: fs_count + other_count,
         fs_docs: fs_count,
         other_docs: other_count,
     })
+}
+
+/// The caller reserves this instance's job before acknowledging the request.
+/// Enumerating the entire index is needed only for the manifest-backed walk.
+pub async fn sync_instance(
+    mutation_tx: &IndexMutationTx,
+    config: &dyn IndexerSources,
+    instance: &SourceInstance,
+    state_dir: &Path,
+    indexed_ids: impl Future<Output = Result<HashSet<String>>>,
+) -> Result<usize> {
+    anyhow::ensure!(
+        instance.source.supports_sync(),
+        "Source cannot be synchronized"
+    );
+    if instance.source.uses_filesystem_indexer() {
+        index_files(
+            mutation_tx,
+            config,
+            state_dir,
+            indexed_ids.await?,
+            FileScan::Full,
+        )
+        .await
+    } else {
+        index_plugin(mutation_tx, instance, true).await
+    }
+}
+
+// Preserve the existing best-effort full/startup scan contract for offline
+// volumes. The instance still reports an incomplete run and keeps its last
+// successful timestamp. A targeted retry surfaces the error to its caller.
+#[derive(Debug)]
+struct OfflineRoots(usize);
+
+impl std::fmt::Display for OfflineRoots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Some indexing roots or volumes are offline. Their previous entries were kept.")
+    }
+}
+
+impl std::error::Error for OfflineRoots {}
+
+fn allow_offline_roots(error: anyhow::Error) -> Result<usize> {
+    error.downcast::<OfflineRoots>().map(|offline| offline.0)
+}
+
+enum FileScan<'a> {
+    Full,
+    Incremental,
+    Replacement(&'a SearchHandle),
+}
+
+/// Share the walk, commit and manifest order between the full rebuild, a
+/// single filesystem refresh and the initial incremental reconciliation.
+async fn index_files(
+    mutation_tx: &IndexMutationTx,
+    config: &dyn IndexerSources,
+    state_dir: &Path,
+    mut indexed_ids: HashSet<String>,
+    scan: FileScan<'_>,
+) -> Result<usize> {
+    let mut manifest = Manifest::load(state_dir);
+    if matches!(scan, FileScan::Full) {
+        manifest.include_indexed_paths(&indexed_ids);
+        indexed_ids = HashSet::new();
+    }
+    let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<Vec<Document>>(2);
+    let fs_source = config.build_fs_source()?;
+    let policy = Box::new(fs_source.path_policy());
+    let runtime = tokio::runtime::Handle::current();
+    let walk_task = tokio::task::spawn_blocking(move || -> Result<_> {
+        let (deleted, complete) =
+            fs_source.index_with_coverage(&mut manifest, &indexed_ids, |docs| {
+                runtime
+                    .block_on(batch_tx.send(docs))
+                    .map_err(|_| anyhow::anyhow!("indexer consumer closed"))
+            })?;
+        Ok((manifest, deleted, complete))
+    });
+    let mut count = 0;
+    while let Some(batch) = batch_rx.recv().await {
+        count += batch.len();
+        // Acknowledge this batch without forcing a commit for every batch.
+        mutation_tx
+            .apply_source(SourceMutation::UpsertMany(batch))
+            .await?;
+    }
+    let (manifest, deleted, complete) = walk_task.await??;
+    let reconcile = !deleted.is_empty() || matches!(scan, FileScan::Full);
+    if reconcile {
+        mutation_tx
+            .send(Mutation::ReconcileFiles(deleted, policy))
+            .await?;
+    }
+    if reconcile || count > 0 || matches!(scan, FileScan::Replacement(_)) {
+        mutation_tx.commit_now().await?;
+    }
+    if let FileScan::Replacement(search) = scan {
+        // Unavailable mounts are retained in the manifest. A new generation
+        // cannot publish unless it has restored every entry.
+        let committed = search.all_doc_ids().await?;
+        let missing = manifest
+            .known_paths()
+            .filter(|path| {
+                !committed.contains(&lixun_core::paths::canonical_fs_doc_id_from_str(path))
+            })
+            .count();
+        anyhow::ensure!(
+            missing == 0,
+            "replacement missing {missing} filesystem entries; restore source availability and restart to resume"
+        );
+    }
+    manifest.save_checked(state_dir)?;
+    anyhow::ensure!(complete, OfflineRoots(count));
+    Ok(count)
 }
 
 pub async fn reindex_paths(
@@ -144,98 +233,25 @@ pub async fn run_incremental(
     state_dir: &Path,
     rebuilt_from_scratch: bool,
 ) -> Result<(usize, usize)> {
-    let mut manifest = Manifest::load(state_dir);
-    let indexed_ids: HashSet<String> = search.all_doc_ids().await.unwrap_or_else(|e| {
-        tracing::warn!(
-            "Could not enumerate existing index doc ids ({}); treating index as empty, will re-surface all manifest entries",
-            e
-        );
-        HashSet::new()
-    });
-    tracing::info!(
-        "Incremental indexer: manifest has {} entries, index has {} docs",
-        manifest.len(),
-        indexed_ids.len()
-    );
-
-    let fs_count = {
-        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<Vec<Document>>(2);
-        let fs_source = config.build_fs_source()?;
-        let policy = Box::new(fs_source.path_policy());
-        let manifest_for_walk = std::mem::take(&mut manifest);
-        let runtime = tokio::runtime::Handle::current();
-
-        let walk_task = tokio::task::spawn_blocking(move || -> Result<(Manifest, Vec<String>)> {
-            let mut manifest = manifest_for_walk;
-            let deleted =
-                fs_source.index_incremental_batched(&mut manifest, &indexed_ids, |docs| {
-                    runtime
-                        .block_on(batch_tx.send(docs))
-                        .map_err(|_| anyhow::anyhow!("indexer consumer closed"))?;
-                    Ok(())
-                })?;
-            Ok((manifest, deleted))
-        });
-
-        let mut fs_count = 0usize;
-        while let Some(batch) = batch_rx.recv().await {
-            fs_count += batch.len();
-            mutation_tx.send(Mutation::UpsertMany(batch)).await?;
-            // Backpressure only — see reindex_full for why not barrier().
-            mutation_tx.applied().await?;
-        }
-
-        let (returned_manifest, deleted_ids) = walk_task.await??;
-        manifest = returned_manifest;
-
-        let had_deletes = !deleted_ids.is_empty();
-        if had_deletes {
-            let del_count = deleted_ids.len();
-            mutation_tx
-                .send(Mutation::ReconcileFiles(deleted_ids, policy))
-                .await?;
-            tracing::info!(
-                "Filesystem incremental: +{} docs, -{} deleted",
-                fs_count,
-                del_count
-            );
-        } else if fs_count > 0 {
-            tracing::info!("Filesystem incremental: +{} docs", fs_count);
-        }
-
-        if fs_count > 0 || had_deletes {
-            // One durable commit before manifest.save below, so the
-            // manifest never claims work the index hasn't persisted.
-            mutation_tx.commit_now().await?;
-        }
-
-        fs_count
-    };
-
-    let reason = if rebuilt_from_scratch {
-        ReindexReason::SchemaWipe
+    let (scan, reason) = if rebuilt_from_scratch {
+        (FileScan::Replacement(search), ReindexReason::SchemaWipe)
     } else {
-        ReindexReason::Startup
+        (FileScan::Incremental, ReindexReason::Startup)
     };
+    let fs_count = registry
+        .file_activity()
+        .track(async {
+            let indexed_ids = search.all_doc_ids().await.unwrap_or_else(|e| {
+                tracing::warn!(
+                    "Could not enumerate existing index doc ids ({e}); treating index as empty"
+                );
+                HashSet::new()
+            });
+            index_files(mutation_tx, config, state_dir, indexed_ids, scan).await
+        })
+        .await
+        .or_else(allow_offline_roots)?;
     let other_count = reindex_non_fs_from_registry(mutation_tx, registry, reason).await?;
-
-    if rebuilt_from_scratch {
-        // The manifest retains entries on unavailable mounts. A staging
-        // generation starts empty and cannot publish until these are restored.
-        mutation_tx.commit_now().await?;
-        let committed = search.all_doc_ids().await?;
-        let missing = manifest
-            .known_paths()
-            .filter(|path| {
-                !committed.contains(&lixun_core::paths::canonical_fs_doc_id_from_str(path))
-            })
-            .count();
-        anyhow::ensure!(
-            missing == 0,
-            "replacement missing {missing} filesystem entries; restore source availability and restart to resume"
-        );
-    }
-    manifest.save_checked(state_dir)?;
     Ok((fs_count, other_count))
 }
 
@@ -273,65 +289,137 @@ async fn reindex_non_fs_from_registry(
     registry: &SourceRegistry,
     reason: ReindexReason,
 ) -> Result<usize> {
-    let writer_sink: Arc<dyn MutationSink> = Arc::new(WriterSink::new(mutation_tx.clone()));
-    let counter = Arc::new(AtomicUsize::new(0));
-    let counting_sink: Arc<dyn MutationSink> = Arc::new(CountingSink::new(
-        Arc::clone(&writer_sink),
-        Arc::clone(&counter),
-    ));
-
-    let mut ran = false;
+    let mut total = 0;
     for inst in &registry.instances {
         if !reason.includes(inst) {
             continue;
         }
-        ran = true;
-        let instance_id = inst.instance_id.clone();
-        let state_dir = inst.state_dir.clone();
-        let source = Arc::clone(&inst.source);
-        let sink_for_task = Arc::clone(&counting_sink);
-        let before = counter.load(Ordering::Relaxed);
-
-        let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
-        tokio::task::spawn_blocking(move || {
-            let ctx = SourceContext {
-                instance_id: &instance_id,
-                state_dir: &state_dir,
-            };
-            let r = source.reindex_full(&ctx, sink_for_task.as_ref());
-            let _ = tx.send(r);
-        });
-        if let Err(error) = rx.await? {
-            if matches!(reason, ReindexReason::Startup) {
-                tracing::warn!(instance = %inst.instance_id, %error, "startup reconciliation failed");
-                continue;
-            }
-            return Err(error);
+        if !inst.source.automatic_sync_available() {
+            inst.activity
+                .note_error("Source data unavailable. Automatic synchronization skipped.");
+            continue;
         }
-        mutation_tx.applied().await?;
-        let emitted = counter.load(Ordering::Relaxed) - before;
-        tracing::info!(
-            "Source instance {} reindexed ({} upserts)",
-            inst.instance_id,
-            emitted
-        );
+        let result = inst
+            .activity
+            .track(index_plugin(mutation_tx, inst, false))
+            .await;
+        match result {
+            Ok(count) => total += count,
+            Err(error) if matches!(reason, ReindexReason::Startup) => {
+                tracing::warn!(instance = %inst.instance_id, %error, "startup reconciliation failed");
+            }
+            Err(error) => return Err(error),
+        }
     }
+    Ok(total)
+}
 
-    if ran && matches!(reason, ReindexReason::Startup) {
-        // A source can emit only deletions, without contributing upserts.
+async fn index_plugin(
+    mutation_tx: &IndexMutationTx,
+    inst: &SourceInstance,
+    targeted: bool,
+) -> Result<usize> {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let sink = CountingSink::new(
+        Arc::new(WriterSink::new(mutation_tx.clone())),
+        counter.clone(),
+    );
+    let instance = inst.clone();
+    let (changed, retained) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let ctx = SourceContext {
+            instance_id: &instance.instance_id,
+            state_dir: &instance.state_dir,
+        };
+        let retained = if targeted {
+            let scoped = SyncSink {
+                sink: &sink,
+                id: ctx.instance_id,
+                retained: Mutex::default(),
+            };
+            instance.source.sync(&ctx, &scoped)?;
+            scoped.retained.into_inner().unwrap()
+        } else {
+            instance.source.reindex_full(&ctx, &sink)?;
+            None
+        };
+        Ok((sink.changed.load(Ordering::Relaxed), retained))
+    })
+    .await??;
+    let replaced = retained.is_some();
+    if let Some(ids) = retained {
+        mutation_tx
+            .reconcile_source(inst.instance_id.clone(), ids)
+            .await?;
+    }
+    // A source may emit only deletions. Completion must still wait for
+    // those to become visible before reporting a successful refresh.
+    if changed || replaced {
         mutation_tx.commit_now().await?;
     }
-    Ok(counter.load(Ordering::Relaxed))
+    let count = counter.load(Ordering::Relaxed);
+    tracing::info!(instance = %inst.instance_id, count, "Source reindexed");
+    Ok(count)
+}
+
+/// A plugin usually starts a full scan by purging its previous documents.
+/// For an explicit retry, defer that purge until the last batch succeeds.
+/// Stream bodies to the writer as usual and keep only the replacement IDs.
+struct SyncSink<'a> {
+    sink: &'a dyn MutationSink,
+    id: &'a str,
+    retained: Mutex<Option<HashSet<String>>>,
+}
+
+impl MutationSink for SyncSink<'_> {
+    fn emit(&self, mutation: SourceMutation) -> Result<()> {
+        {
+            let mut retained = self.retained.lock().unwrap();
+            let mut remember = |doc: &Document| -> Result<()> {
+                anyhow::ensure!(
+                    doc.source_instance == self.id,
+                    "Document belongs to another source instance"
+                );
+                if let Some(ids) = retained.as_mut() {
+                    ids.insert(doc.id.0.clone());
+                }
+                Ok(())
+            };
+            match &mutation {
+                SourceMutation::DeleteSourceInstance { instance_id } => {
+                    anyhow::ensure!(
+                        instance_id == self.id,
+                        "Cannot replace a different source instance"
+                    );
+                    *retained = Some(HashSet::new());
+                    return Ok(());
+                }
+                SourceMutation::Upsert(doc) => remember(doc)?,
+                SourceMutation::UpsertMany(docs) => docs.iter().try_for_each(remember)?,
+                SourceMutation::Delete { doc_id } => {
+                    if let Some(ids) = retained.as_mut() {
+                        ids.remove(doc_id);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.sink.emit(mutation)
+    }
 }
 
 struct CountingSink {
+    changed: AtomicBool,
     inner: Arc<dyn MutationSink>,
     counter: Arc<AtomicUsize>,
 }
 
 impl CountingSink {
     fn new(inner: Arc<dyn MutationSink>, counter: Arc<AtomicUsize>) -> Self {
-        Self { inner, counter }
+        Self {
+            inner,
+            counter,
+            changed: AtomicBool::new(false),
+        }
     }
 }
 
@@ -346,7 +434,9 @@ impl MutationSink for CountingSink {
             }
             _ => {}
         }
-        self.inner.emit(mutation)
+        self.inner.emit(mutation)?;
+        self.changed.store(true, Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -357,7 +447,6 @@ mod tests {
     use lixun_sources::IndexerSource;
     use lixun_sources::source::{MutationSink as SourceSink, WatchSpec};
     use std::path::PathBuf;
-    use std::sync::Mutex;
 
     struct CaptureSink(Mutex<Vec<SourceMutation>>);
 
@@ -374,6 +463,10 @@ mod tests {
     }
 
     impl IndexerSource for StubSource {
+        fn supports_sync(&self) -> bool {
+            self.kind != "search"
+        }
+
         fn uses_filesystem_indexer(&self) -> bool {
             self.kind == "walk"
         }
@@ -400,7 +493,14 @@ mod tests {
             sink.emit(SourceMutation::DeleteSourceInstance {
                 instance_id: ctx.instance_id.to_string(),
             })?;
+            if self.kind == "unavailable" {
+                anyhow::bail!("source read failed");
+            }
+            if self.kind == "empty" {
+                return Ok(());
+            }
             let doc = Document {
+                relations: Default::default(),
                 id: DocId(format!("{}:1", ctx.instance_id)),
                 category: Category::File,
                 title: "stub".into(),
@@ -428,6 +528,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_refresh_preserves_prior_entries_and_empty_success_purges_only_its_instance() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index =
+            lixun_index::LixunIndex::create_or_open(tmp.path(), Default::default()).unwrap();
+        let (tx, search, _writer) = crate::index_service::spawn_writer_service(index).unwrap();
+        let instance = |id: &str, kind| SourceInstance {
+            instance_id: id.into(),
+            state_dir: tmp.path().to_owned(),
+            activity: Arc::default(),
+            source: Arc::new(StubSource {
+                kind,
+                emitted_for: Mutex::default(),
+            }),
+        };
+        for id in ["one", "two"] {
+            index_plugin(&tx, &instance(id, "archive"), true)
+                .await
+                .unwrap();
+        }
+        let before = search.all_doc_ids().await.unwrap();
+        assert_eq!(before.len(), 2);
+        assert!(
+            index_plugin(&tx, &instance("one", "unavailable"), true)
+                .await
+                .is_err()
+        );
+        tx.commit_now().await.unwrap();
+        assert_eq!(search.all_doc_ids().await.unwrap(), before);
+        index_plugin(&tx, &instance("one", "empty"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            search.all_doc_ids().await.unwrap(),
+            HashSet::from(["two:1".into()])
+        );
+    }
+
+    #[test]
+    fn a_sync_target_must_be_unique_and_explicitly_supported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut registry = SourceRegistry::new();
+        let stub = Arc::new(StubSource {
+            kind: "search",
+            emitted_for: Mutex::default(),
+        });
+        registry.register("dynamic".into(), tmp.path(), stub.clone());
+        assert!(registry.statuses().is_empty());
+        assert!(registry.sync_target("dynamic").is_err());
+        assert!(registry.sync_target("").is_err());
+        assert!(registry.sync_target("absent").is_err());
+        let active = Arc::new(StubSource {
+            kind: "archive",
+            emitted_for: Mutex::default(),
+        });
+        registry.register("primary".into(), tmp.path(), active);
+        assert_eq!(registry.statuses().len(), 1);
+        assert!(registry.sync_target("primary").is_ok());
+        registry.register("primary".into(), tmp.path(), stub);
+        assert!(registry.sync_target("primary").is_err());
+    }
+
+    #[tokio::test]
     async fn manual_rebuild_includes_a_source_that_opts_out_after_schema_changes() {
         let tmp = tempfile::tempdir().unwrap();
         let index = lixun_index::LixunIndex::create_or_open(
@@ -438,6 +600,7 @@ mod tests {
         let (tx, search, _writer) = crate::index_service::spawn_writer_service(index).unwrap();
         let mut registry = SourceRegistry::new();
         registry.instances.push(crate::registry::SourceInstance {
+            activity: Arc::default(),
             instance_id: "archive".into(),
             state_dir: tmp.path().to_owned(),
             source: Arc::new(StubSource {
@@ -470,6 +633,7 @@ mod tests {
         let mut registry = SourceRegistry::new();
         for kind in ["walk", "startup", "archive"] {
             registry.instances.push(crate::registry::SourceInstance {
+                activity: Arc::default(),
                 instance_id: kind.into(),
                 state_dir: tmp.path().to_owned(),
                 source: Arc::new(StubSource {
@@ -501,6 +665,7 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
 
         let doc = Document {
+            relations: Default::default(),
             id: DocId("x:1".into()),
             category: Category::File,
             title: String::new(),
@@ -532,6 +697,7 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 1);
 
         let mk_doc = |id: &str| Document {
+            relations: Default::default(),
             id: DocId(id.into()),
             category: Category::File,
             title: String::new(),

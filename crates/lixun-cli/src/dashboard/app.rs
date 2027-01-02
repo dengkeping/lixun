@@ -1,6 +1,7 @@
 //! Main application state and loop for the TUI dashboard.
 
 use crate::dashboard::log_entry::{LogEntry, LogLevel};
+use crate::dashboard::sources::Sources;
 use chrono::{DateTime, Utc};
 use crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use lixun_core::Hit;
@@ -61,6 +62,7 @@ pub struct App {
     // Services
     pub ocr_stats: Option<OcrStats>,
     pub semantic_status: SemanticStatus,
+    pub sources: Sources,
 
     // Daemon restart
     pub restart_pending: bool,
@@ -231,6 +233,7 @@ impl App {
             // Services
             ocr_stats: None,
             semantic_status: SemanticStatus::Off,
+            sources: Sources::default(),
 
             // Daemon restart
             restart_pending: false,
@@ -266,7 +269,9 @@ impl App {
 
     /// Handle keyboard input events.
     pub fn handle_key(&mut self, key: KeyEvent) {
-        if self.log_filter_editing {
+        if self.sources.is_open() || key.code == KeyCode::F(2) {
+            self.sources.handle_key(key);
+        } else if self.log_filter_editing {
             self.handle_filter_editing_key(key);
         } else {
             match self.input_mode {
@@ -453,6 +458,10 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.sources.is_open() {
+            self.sources.handle_mouse(mouse);
+            return;
+        }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
                 self.handle_scroll_up();

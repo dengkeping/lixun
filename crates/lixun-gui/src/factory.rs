@@ -517,7 +517,7 @@ fn relative_caption_timestamp(
         .filter(|_| sources.contains(&hit.source_instance))
 }
 
-fn absolute_date(ts: i64) -> Option<String> {
+pub(crate) fn absolute_date(ts: i64) -> Option<String> {
     use chrono::TimeZone;
     chrono::Local
         .timestamp_opt(ts, 0)
@@ -1403,13 +1403,18 @@ fn install_row_preview_actions(
             let Some(path) = hit_file_path(&hit) else {
                 return;
             };
-            dispatch_click_pair(&hit.id.0, openwith_entry.text().as_str());
+            let query = crate::private_session::selection_query(&openwith_entry);
+            if let Some(query) = &query {
+                dispatch_click_pair(&hit.id.0, query);
+            }
             if let Err(e) = crate::actions::launch_with_app_id(&app_id, &path) {
                 tracing::error!("open-with failed: {}", e);
                 openwith_status.show_error(&format!(
                     "Couldn't open \u{201c}{}\u{201d}: {}",
                     hit.title, e
                 ));
+            } else if query.is_none() {
+                let _ = openwith_entry.activate_action("app.clear-and-hide-launcher", None);
             }
         }
     });

@@ -6,10 +6,14 @@
 
 use anyhow::Result;
 use lixun_core::paths::{canonical_fs_doc_id, canonical_fs_doc_id_from_str, canonical_fs_path_str};
-use lixun_core::{Action, Category, DocId, Document, RowMenuDef, RowMenuItem, RowMenuVerb};
+use lixun_core::{
+    Action, Category, DocId, Document, RelationKeys, RowMenuDef, RowMenuItem, RowMenuVerb,
+};
 use lixun_extract::ExtractorCapabilities;
 use rayon::prelude::*;
 use std::collections::HashSet;
+use std::fs::{Metadata, OpenOptions};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -17,6 +21,56 @@ use crate::has_body::HasBody;
 use crate::manifest::Manifest;
 use crate::mime_icons;
 use crate::ocr_enqueue::OcrEnqueue;
+
+/// Shared by the initial scan and file watcher. Filename matching is still
+/// possible when reading content is disabled or exceeds the extraction cap.
+pub fn file_relations(path: &Path, size: u64, max_bytes: u64) -> RelationKeys {
+    if size == 0 {
+        return RelationKeys::default();
+    }
+    let Ok(before) = path.symlink_metadata() else {
+        return RelationKeys::default();
+    };
+    if !before.is_file() || before.len() != size {
+        return RelationKeys::default();
+    }
+    RelationKeys {
+        family: path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(RelationKeys::filename_family),
+        digest: if size <= max_bytes {
+            stable_digest(path, &before)
+        } else {
+            None
+        },
+        ..Default::default()
+    }
+}
+
+fn stable_digest(path: &Path, before: &Metadata) -> Option<String> {
+    // The entry can change into a symlink or FIFO between stat and open.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let unchanged = |m: Metadata| {
+        m.is_file()
+            && m.dev() == before.dev()
+            && m.ino() == before.ino()
+            && m.len() == before.len()
+            && m.mtime() == before.mtime()
+            && m.mtime_nsec() == before.mtime_nsec()
+            && m.ctime() == before.ctime()
+            && m.ctime_nsec() == before.ctime_nsec()
+    };
+    if !unchanged(file.metadata().ok()?) {
+        return None;
+    }
+    let digest = RelationKeys::read_digest(file, before.len())?;
+    unchanged(path.symlink_metadata().ok()?).then_some(digest)
+}
 
 /// Filesystem source configuration.
 pub struct FsSource {
@@ -207,7 +261,12 @@ impl FsSource {
         )
     }
 
-    fn build_document(meta: FileMeta, body: Option<String>, extract_fail: bool) -> Document {
+    fn build_document(
+        meta: FileMeta,
+        body: Option<String>,
+        extract_fail: bool,
+        max_size: u64,
+    ) -> Document {
         let (icon_name, kind_label, mime) = if meta.is_dir {
             ("folder".to_string(), "Folder".to_string(), None)
         } else {
@@ -217,6 +276,11 @@ impl FsSource {
 
         Document {
             id: DocId(format!("fs:{}", meta.path_str)),
+            relations: if meta.is_dir {
+                RelationKeys::default()
+            } else {
+                file_relations(&meta.path, meta.size, max_size)
+            },
             category: Category::File,
             title: meta.filename,
             subtitle: meta.path_str.clone(),
@@ -256,7 +320,7 @@ impl FsSource {
             )
         };
         let failed = result.is_err();
-        Self::build_document(meta, result.unwrap_or_default(), failed)
+        Self::build_document(meta, result.unwrap_or_default(), failed, max_size)
     }
 
     const BATCH_SIZE: usize = 2000;
@@ -278,14 +342,29 @@ impl FsSource {
         &self,
         manifest: &mut Manifest,
         indexed_ids: &HashSet<String>,
-        mut on_batch: F,
+        on_batch: F,
     ) -> Result<Vec<String>>
     where
         F: FnMut(Vec<Document>) -> Result<()>,
     {
-        let max_size = self.max_file_size_mb * 1024 * 1024;
+        self.index_with_coverage(manifest, indexed_ids, on_batch)
+            .map(|(deleted, _)| deleted)
+    }
 
-        let (changed_metas, deleted_ids) = self.scan_manifest(manifest, indexed_ids);
+    /// Return the deletions and whether all roots and previously mounted
+    /// volumes were available. Retain indexed documents from offline roots.
+    pub fn index_with_coverage<F>(
+        &self,
+        manifest: &mut Manifest,
+        indexed_ids: &HashSet<String>,
+        mut on_batch: F,
+    ) -> Result<(Vec<String>, bool)>
+    where
+        F: FnMut(Vec<Document>) -> Result<()>,
+    {
+        let max_size = self.max_file_size_mb.saturating_mul(1024 * 1024);
+
+        let (changed_metas, deleted_ids, complete) = self.scan_manifest(manifest, indexed_ids);
 
         for path in &deleted_ids {
             manifest.remove(path.strip_prefix("fs:").unwrap());
@@ -300,7 +379,7 @@ impl FsSource {
             } else {
                 tracing::info!("Filesystem: no changes detected");
             }
-            return Ok(deleted_ids);
+            return Ok((deleted_ids, complete));
         }
 
         tracing::info!(
@@ -353,14 +432,14 @@ impl FsSource {
             deleted_ids.len(),
             extract_fails,
         );
-        Ok(deleted_ids)
+        Ok((deleted_ids, complete))
     }
 
     fn scan_manifest(
         &self,
         manifest: &mut Manifest,
         indexed_ids: &HashSet<String>,
-    ) -> (Vec<FileMeta>, Vec<String>) {
+    ) -> (Vec<FileMeta>, Vec<String>, bool) {
         let mut current_files: HashSet<String> = HashSet::new();
         let mut changed_metas: Vec<FileMeta> = Vec::new();
         let mut resurrected: u64 = 0;
@@ -461,13 +540,15 @@ impl FsSource {
             })
             .map(|p| format!("fs:{p}"))
             .collect();
-        (changed_metas, deleted_ids)
+        let complete =
+            offline.is_empty() && !self.roots.iter().any(|root| unreadable.contains(root));
+        (changed_metas, deleted_ids, complete)
     }
 }
 
 impl FsSource {
     pub fn index_all(&self) -> Result<Vec<Document>> {
-        let max_size = self.max_file_size_mb * 1024 * 1024;
+        let max_size = self.max_file_size_mb.saturating_mul(1024 * 1024);
 
         let mut metas: Vec<FileMeta> = Vec::new();
 
@@ -541,6 +622,10 @@ impl FsSource {
 }
 
 impl crate::source::IndexerSource for FsSource {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
     fn uses_filesystem_indexer(&self) -> bool {
         true
     }
@@ -898,6 +983,43 @@ mod tests {
     }
 
     #[test]
+    fn file_relations_respect_size_limit_and_reject_stale_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("Report_v3.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let keys = file_relations(&path, 5, 5);
+        assert_eq!(keys.family.as_deref(), Some("report.txt"));
+        assert_eq!(keys.digest, RelationKeys::content_digest(b"hello"));
+        let too_big = file_relations(&path, 5, 4);
+        assert_eq!(too_big.family, keys.family);
+        assert_eq!(too_big.digest, None);
+        assert_eq!(file_relations(&path, 4, 5), RelationKeys::default());
+        let before = path.metadata().unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(stable_digest(&path, &before), None);
+    }
+
+    #[test]
+    fn file_relations_skip_empty_files_links_directories_and_special_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("empty.txt");
+        std::fs::write(&path, b"").unwrap();
+        let link = tmp.path().join("link.txt");
+        let file = tmp.path().join("target.txt");
+        std::fs::write(&file, b"something").unwrap();
+        std::os::unix::fs::symlink(file, &link).unwrap();
+        let socket = tmp.path().join("socket.txt");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        for entry in [path.as_path(), link.as_path(), tmp.path(), socket.as_path()] {
+            let size = entry.metadata().unwrap().len();
+            assert_eq!(file_relations(entry, size, 4096), RelationKeys::default());
+        }
+    }
+
+    #[test]
     fn test_index_all_sets_pdf_icon_and_kind() {
         let tmp = tempfile::tempdir().unwrap();
         let pdf_path = tmp.path().join("report.pdf");
@@ -926,6 +1048,8 @@ mod tests {
 
         assert_eq!(doc.icon_name.as_deref(), Some("text-x-generic"));
         assert_eq!(doc.kind_label.as_deref(), Some("File"));
+        assert_eq!(doc.relations.digest, RelationKeys::content_digest(b"hello"));
+        assert_eq!(doc.relations.family.as_deref(), Some("mystery.unknownext"));
     }
 
     fn write_png(path: &Path, w: u32, h: u32) {

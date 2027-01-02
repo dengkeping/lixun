@@ -13,6 +13,7 @@ use anyhow::Result;
 use lixun_index::normalize::normalize_for_latch_key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 const MAX_COUNT: u32 = 50;
@@ -118,36 +119,46 @@ impl QueryLatchStore {
         (1.0 + weight * raw).clamp(1.0, cap)
     }
 
-    /// Drop every latch entry pointing at `doc_id`, across all query
-    /// keys (C2 "Reset ranking"). Query keys left empty afterwards
-    /// are removed entirely. Returns `true` when anything was
-    /// deleted.
     pub fn remove_excluded(
         &mut self,
         excludes_query: impl Fn(&str) -> bool,
         excludes_doc: impl Fn(&str) -> bool,
     ) -> usize {
-        let mut removed = 0;
-        self.by_query.retain(|query, docs| {
-            let before = docs.len();
+        self.prune(|query, docs| {
             if excludes_query(query) {
                 docs.clear();
             } else {
                 docs.retain(|id, _| !excludes_doc(id));
             }
-            removed += before - docs.len();
-            !docs.is_empty()
-        });
-        removed
+        })
     }
 
+    /// A pair stores an aggregate count and only its last selection time.
+    /// A matching pair therefore leaves the ranking store as a unit.
+    pub fn forget(&mut self, range: Option<RangeInclusive<i64>>) -> usize {
+        self.prune(|_, docs| {
+            docs.retain(|_, entry| {
+                range
+                    .as_ref()
+                    .is_some_and(|period| !period.contains(&entry.last_ts))
+            });
+        })
+    }
+
+    /// Drop every association pointing at this document across all queries.
     pub fn remove_doc(&mut self, doc_id: &str) -> bool {
-        let mut removed = false;
-        self.by_query.retain(|_, per_query| {
-            if per_query.remove(doc_id).is_some() {
-                removed = true;
-            }
-            !per_query.is_empty()
+        self.prune(|_, docs| {
+            docs.remove(doc_id);
+        }) > 0
+    }
+
+    fn prune(&mut self, remove: impl Fn(&str, &mut HashMap<String, LatchEntry>)) -> usize {
+        let mut removed = 0;
+        self.by_query.retain(|query, docs| {
+            let before = docs.len();
+            remove(query, docs);
+            removed += before - docs.len();
+            !docs.is_empty()
         });
         removed
     }
@@ -169,6 +180,25 @@ impl QueryLatchStore {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn forget_counts_associations_by_last_use_and_prunes_empty_queries() {
+        let mut store = QueryLatchStore::default();
+        store.record("mixed", "old", 9);
+        store.record("mixed", "updated", 9);
+        store.record("mixed", "updated", 10);
+        store.record("mixed", "future", 15);
+        store.record("mixed", "future", 21);
+        store.record("single", "other", 20);
+        assert_eq!(store.forget(Some(10..=20)), 2);
+        assert_eq!(store.forget(Some(10..=20)), 0);
+        assert!(store.strong("mixed", "old", 1));
+        assert!(store.strong("mixed", "future", 2));
+        assert!(!store.strong("mixed", "updated", 1));
+        assert_eq!(store.by_query.len(), 1);
+        assert_eq!(store.forget(None), 2);
+        assert!(store.by_query.is_empty());
+    }
 
     #[test]
     fn cap_and_ordering() {

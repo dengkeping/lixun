@@ -159,6 +159,35 @@ impl HybridSearchHandle {
         self.inner.has_body(doc_id).await
     }
 
+    pub async fn document_targets(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<(lixun_core::Hit, Option<String>)>> {
+        self.inner.document_targets(ids).await
+    }
+
+    /// Detect a reader refresh between related lookups and target resolution.
+    pub fn reload_epoch(&self) -> u64 {
+        self.inner.reload_epoch()
+    }
+
+    pub async fn confirmed_links(
+        &self,
+        anchors: Vec<String>,
+        visible: impl Fn(&str, &str) -> bool + Send + 'static,
+    ) -> Result<lixun_index::ConfirmedLinks> {
+        self.inner.confirmed_links(anchors, visible).await
+    }
+
+    pub async fn related(
+        &self,
+        doc_id: String,
+        other_id: Option<String>,
+        visible: impl Fn(&str, &str) -> bool + Send + 'static,
+    ) -> Result<lixun_index::RelatedResult> {
+        self.inner.related(doc_id, other_id, visible).await
+    }
+
     pub async fn get_body(&self, doc_id: &str) -> Result<Option<String>> {
         self.inner.get_body(doc_id).await
     }

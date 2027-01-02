@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libc = "0.2"
 tempfile = "3"
 lixun-core = { path = "../lixun-core" }
 lixun-extract = { path = "../lixun-extract" }

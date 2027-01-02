@@ -54,6 +54,9 @@ impl AppsSource {
     }
 
     fn parse_desktop_file(path: &Path) -> Option<DesktopEntry> {
+        if !path.is_file() {
+            return None;
+        }
         let content = std::fs::read_to_string(path).ok()?;
 
         let mut name = String::new();
@@ -197,6 +200,7 @@ impl AppsSource {
                         recipients: None,
                         source_instance: "builtin:apps".into(),
                         extra: Vec::new(),
+                        relations: Default::default(),
                         mime: None,
                     });
                 }
@@ -208,7 +212,21 @@ impl AppsSource {
     }
 }
 
+impl crate::source::LiveCatalog for AppsSource {
+    fn documents(&self) -> Result<Vec<Document>> {
+        self.index_all()
+    }
+}
+
 impl crate::source::IndexerSource for AppsSource {
+    fn live_catalog(&self) -> Option<&dyn crate::source::LiveCatalog> {
+        Some(self)
+    }
+
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
     fn kind(&self) -> &'static str {
         "apps"
     }
@@ -311,7 +329,8 @@ mod tests {
             "[Desktop Entry]\nType=Application\nName=Example\nExec=example\n",
         )
         .unwrap();
-        source.reindex_full(&ctx, &sink).unwrap();
+        assert!(source.supports_sync());
+        source.sync(&ctx, &sink).unwrap();
         fs::remove_file(path).unwrap();
         source.on_fs_events(&ctx, &[], &sink).unwrap();
         let mutations = sink.0.into_inner().unwrap();

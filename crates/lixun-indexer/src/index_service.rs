@@ -9,6 +9,7 @@ use anyhow::Result;
 use lixun_core::Document;
 use lixun_index::{LixunIndex, TantivyDoc, TantivyIndexWriter};
 use lixun_mutation::{MutationBatch, MutationBroadcaster, NoopBroadcaster, UpsertedDoc};
+use lixun_sources::source::Mutation as SourceMutation;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,11 +63,22 @@ pub const DEFAULT_WRITER_HEAP_BYTES: usize = 100_000_000;
 
 #[allow(dead_code)]
 pub enum Mutation {
+    /// Return this source operation's result before waiting for a commit.
+    ApplySource {
+        mutation: SourceMutation,
+        receipt: oneshot::Sender<Result<()>>,
+    },
     Upsert(Box<Document>),
     Delete(String),
     UpsertMany(Vec<Document>),
     DeleteMany(Vec<String>),
     ReconcileFiles(Vec<String>, Box<lixun_sources::exclude::PathPolicy>),
+    /// Finish an instance refresh by removing only obsolete documents.
+    ReconcileSource {
+        instance_id: String,
+        retained: HashSet<String>,
+        receipt: oneshot::Sender<Result<()>>,
+    },
     /// Purge every doc whose id equals `prefix` OR starts with
     /// `prefix + "/"`. Sole entry point for directory removals and
     /// rename-aways: a watched dir vanishes, the watcher emits this
@@ -127,6 +139,37 @@ impl IndexMutationTx {
             .map_err(|_| anyhow::anyhow!("index writer service has shut down"))
     }
 
+    /// An acknowledgement belongs to one producer and its own mutation.
+    /// The caller still commits at the end of a successful synchronization.
+    pub async fn apply_source(&self, mutation: SourceMutation) -> Result<()> {
+        if matches!(&mutation, SourceMutation::UpsertMany(docs) if docs.is_empty()) {
+            return Ok(());
+        }
+        let (receipt, applied) = oneshot::channel();
+        self.send(Mutation::ApplySource { mutation, receipt })
+            .await?;
+        applied
+            .await
+            .map_err(|_| anyhow::anyhow!("source update acknowledgement dropped"))?
+    }
+
+    pub(crate) async fn reconcile_source(
+        &self,
+        instance_id: String,
+        retained: HashSet<String>,
+    ) -> Result<()> {
+        let (receipt, staged) = oneshot::channel();
+        self.send(Mutation::ReconcileSource {
+            instance_id,
+            retained,
+            receipt,
+        })
+        .await?;
+        staged
+            .await
+            .map_err(|_| anyhow::anyhow!("source reconciliation interrupted"))?
+    }
+
     pub async fn barrier(&self) -> Result<u64> {
         let (tx, rx) = oneshot::channel();
         self.send(Mutation::Barrier(tx)).await?;
@@ -168,6 +211,7 @@ impl IndexMutationTx {
 #[derive(Clone)]
 pub struct SearchHandle {
     index: Arc<LixunIndex>,
+    catalog: Option<Arc<crate::catalog::Catalog>>,
     permits: Arc<Semaphore>,
     /// Bounded lexical result cache keyed by (query text, limit, category,
     /// reload epoch, hidden ids). The epoch component means a commit+reload
@@ -216,9 +260,24 @@ impl SearchHandle {
     pub fn with_concurrency(index: Arc<LixunIndex>, concurrency: usize) -> Self {
         Self {
             index,
+            catalog: None,
             permits: Arc::new(Semaphore::new(concurrency.max(1))),
             result_cache: Arc::default(),
         }
+    }
+
+    /// Serve a frozen generation until the replacement is ready. Keep
+    /// independent, inexpensive catalogs current even if the writer stalls.
+    pub fn previous_generation(index: LixunIndex, registry: Arc<crate::SourceRegistry>) -> Self {
+        let mut reader = Self::new(Arc::new(index));
+        if registry
+            .instances
+            .iter()
+            .any(|i| i.source.live_catalog().is_some())
+        {
+            reader.catalog = Some(Arc::new(crate::catalog::Catalog::new(registry)));
+        }
+        reader
     }
 
     async fn run_blocking<F, R>(&self, f: F) -> Result<R>
@@ -244,8 +303,12 @@ impl SearchHandle {
     }
 
     pub async fn search(&self, query: &lixun_core::Query) -> Result<Vec<lixun_core::Hit>> {
-        let q = query.clone();
-        self.run_blocking(move |idx| idx.search(&q)).await
+        Ok(self
+            .search_with_breakdown(query)
+            .await?
+            .into_iter()
+            .map(|(hit, _)| hit)
+            .collect())
     }
 
     pub async fn search_with_breakdown(
@@ -273,7 +336,7 @@ impl SearchHandle {
             query.text.clone(),
             query.limit,
             category,
-            self.index.reload_epoch(),
+            self.reload_epoch(),
         );
         if let Ok(cache) = self.result_cache.lock()
             && let Some(pairs) = cache.get(&key, &hidden)
@@ -282,10 +345,20 @@ impl SearchHandle {
         }
         let q = query.clone();
         let excluded = Arc::clone(&hidden);
-        let pairs = self
-            .run_blocking(move |idx| idx.search_visible(&q, category, &excluded))
+        let catalog = self.catalog.clone();
+        let (pairs, cacheable) = self
+            .run_blocking(move |idx| {
+                if let Some(snapshot) = catalog.as_ref().and_then(|c| c.snapshot(idx)) {
+                    return Ok((snapshot.search(idx, &q, category, &excluded)?, true));
+                }
+                // Retry on the next query if reading a live source failed.
+                Ok((
+                    idx.search_visible(&q, category, &excluded)?,
+                    catalog.is_none(),
+                ))
+            })
             .await?;
-        if let Ok(mut cache) = self.result_cache.lock() {
+        if cacheable && let Ok(mut cache) = self.result_cache.lock() {
             cache.put(key, hidden, pairs.clone());
         }
         Ok(pairs)
@@ -315,6 +388,57 @@ impl SearchHandle {
     pub async fn has_body(&self, doc_id: &str) -> Result<bool> {
         let id = doc_id.to_string();
         self.run_blocking(move |idx| Ok(idx.get_body_by_id(&id)?.is_some()))
+            .await
+    }
+
+    pub async fn document_targets(
+        &self,
+        ids: Vec<String>,
+    ) -> Result<Vec<(lixun_core::Hit, Option<String>)>> {
+        self.resolve(ids, LixunIndex::document_targets).await
+    }
+
+    async fn resolve<T: Send + 'static>(
+        &self,
+        ids: Vec<String>,
+        lookup: fn(&LixunIndex, &[String]) -> Result<Vec<T>>,
+    ) -> Result<Vec<T>> {
+        let catalog = self.catalog.clone();
+        self.run_blocking(move |idx| {
+            if !ids.is_empty()
+                && let Some(snapshot) = catalog.and_then(|c| c.snapshot(idx))
+            {
+                return snapshot.resolve(idx, &ids, lookup);
+            }
+            lookup(idx, &ids)
+        })
+        .await
+    }
+
+    /// Detect a reader refresh between related lookups and target resolution.
+    pub fn reload_epoch(&self) -> u64 {
+        // The previous reader is frozen; only its live catalog can change.
+        self.catalog
+            .as_ref()
+            .map_or_else(|| self.index.reload_epoch(), |c| c.revision())
+    }
+
+    pub async fn confirmed_links(
+        &self,
+        anchors: Vec<String>,
+        visible: impl Fn(&str, &str) -> bool + Send + 'static,
+    ) -> Result<lixun_index::ConfirmedLinks> {
+        self.run_blocking(move |idx| idx.confirmed_links(&anchors, visible))
+            .await
+    }
+
+    pub async fn related(
+        &self,
+        doc_id: String,
+        other_id: Option<String>,
+        visible: impl Fn(&str, &str) -> bool + Send + 'static,
+    ) -> Result<lixun_index::RelatedResult> {
+        self.run_blocking(move |idx| idx.related(&doc_id, other_id.as_deref(), visible))
             .await
     }
 
@@ -353,9 +477,7 @@ impl SearchHandle {
         &self,
         doc_id: &str,
     ) -> Result<Option<(lixun_core::Hit, lixun_core::ScoreBreakdown)>> {
-        let id = doc_id.to_string();
-        self.run_blocking(move |idx| idx.hydrate_doc_by_id(&id))
-            .await
+        Ok(self.hydrate_docs(vec![doc_id.to_string()]).await?.pop())
     }
 
     /// Batch hydration: one blocking hop for the whole id list instead
@@ -365,8 +487,7 @@ impl SearchHandle {
         &self,
         doc_ids: Vec<String>,
     ) -> Result<Vec<(lixun_core::Hit, lixun_core::ScoreBreakdown)>> {
-        self.run_blocking(move |idx| idx.hydrate_docs_by_ids(&doc_ids))
-            .await
+        self.resolve(doc_ids, LixunIndex::hydrate_docs_by_ids).await
     }
 }
 
@@ -495,18 +616,8 @@ async fn writer_loop(
                 match mutation {
                     Mutation::Shutdown => break,
 
-                    Mutation::Barrier(reply) => {
-                        if !dirty {
-                            let _ = reply.send(Ok(generation));
-                        } else {
-                            pending_barriers.push(reply);
-                        }
-                    }
-
-                    Mutation::Applied(reply) => {
-                        // Channel order guarantees every prior mutation on
-                        // this receiver has already been applied above.
-                        let _ = reply.send(());
+                    Mutation::Barrier(reply) if !dirty => {
+                        let _ = reply.send(Ok(generation));
                     }
 
                     Mutation::CommitNow(reply) => {
@@ -527,126 +638,15 @@ async fn writer_loop(
                         }
                     }
 
-                    Mutation::Upsert(doc) => {
-                        if discard_removed_document(&doc, &subtree_tombstones) {
-                            tracing::debug!(
-                                "IndexService: upsert {} dropped, subtree deleted in this batch",
-                                doc.id.0
-                            );
-                        } else if let Err(e) = apply_upsert(&shared, &mut writer, doc.as_ref()) {
-                            tracing::warn!("IndexService: upsert {} failed: {}", doc.id.0, e);
-                        } else {
-                            pending_batch.upsert(doc.as_ref());
-                            dirty = true;
-                        }
-                    }
-
-                    Mutation::UpsertMany(docs) => {
-                        for doc in &docs {
-                            if discard_removed_document(doc, &subtree_tombstones) {
-                                tracing::debug!(
-                                    "IndexService: upsert {} dropped, subtree deleted in this batch",
-                                    doc.id.0
-                                );
-                            } else if let Err(e) = apply_upsert(&shared, &mut writer, doc) {
-                                tracing::warn!("IndexService: upsert {} failed: {}", doc.id.0, e);
-                            } else {
-                                pending_batch.upsert(doc);
-                                dirty = true;
-                            }
-                        }
-                    }
-
-                    Mutation::Delete(id) => {
-                        if let Err(e) = apply_delete(&shared, &mut writer, &id) {
-                            tracing::warn!("IndexService: delete {} failed: {}", id, e);
-                        } else {
-                            pending_batch.delete(id);
-                            dirty = true;
-                        }
-                    }
-
-                    Mutation::DeleteMany(ids) => {
-                        dirty |= apply_deletes(&shared, &mut writer, &mut pending_batch, ids);
-                    }
-                    Mutation::ReconcileFiles(mut ids, policy) => {
-                        ids.retain(|id| id.strip_prefix("fs:").is_some_and(|p| policy.should_remove(std::path::Path::new(p))));
-                        dirty |= apply_deletes(&shared, &mut writer, &mut pending_batch, ids);
-                    }
-
-                    Mutation::DeleteSubtree(prefix) => {
-                        let matched = collect_subtree_ids(&shared, &pending_batch, &prefix);
-                        for id in matched {
-                            if let Err(e) = apply_delete(&shared, &mut writer, &id) {
-                                tracing::warn!(
-                                    "IndexService: delete_subtree {} failed: {}",
-                                    id,
-                                    e
-                                );
-                            } else {
-                                pending_batch.delete(id);
-                                dirty = true;
-                            }
-                        }
-                        subtree_tombstones.insert(prefix);
-                    }
-
-                    Mutation::DeleteSourceInstance { instance_id } => {
-                        if let Err(e) =
-                            apply_delete_source_instance(&shared, &mut writer, &instance_id, &mut pending_batch)
-                        {
-                            tracing::warn!(
-                                "IndexService: delete_source_instance {} failed: {}",
-                                instance_id,
-                                e
-                            );
-                        } else {
-                            tracing::info!(
-                                "IndexService: purged all docs for source instance {}",
-                                instance_id
-                            );
-                            dirty = true;
-                        }
-                    }
-
-                    Mutation::UpsertBody {
-                        doc_id,
-                        body,
-                        expected_mtime,
-                        receipt,
-                    } => {
-                        if id_tombstoned(&doc_id, &subtree_tombstones) {
-                            tracing::debug!(
-                                "IndexService: upsert_body {} dropped, subtree deleted in this batch",
-                                doc_id
-                            );
-                        } else {
-                            match apply_upsert_body(
-                                &shared,
-                                &mut writer,
-                                &pending_batch,
-                                &doc_id,
-                                body,
-                                expected_mtime,
-                            ) {
-                                Ok(Some(updated)) => {
-                                    pending_batch.upsert(&updated);
-                                    pending_barriers.extend(receipt);
-                                    dirty = true;
-                                }
-                                Ok(None) => {
-                                    // Skip reason (doc gone / stale snapshot)
-                                    // already logged by apply_upsert_body.
-                                }
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "IndexService: upsert_body {} failed: {}",
-                                        doc_id,
-                                        e
-                                    );
-                                }
-                            }
-                        }
+                    change => {
+                        dirty |= stage_mutation(
+                            change,
+                            &shared,
+                            &mut writer,
+                            &mut pending_batch,
+                            &mut pending_barriers,
+                            &mut subtree_tombstones,
+                        );
                     }
                 }
             }
@@ -675,7 +675,7 @@ async fn writer_loop(
     tracing::info!("IndexService: shutdown, draining and committing");
     rx.close();
     while let Some(mutation) = rx.recv().await {
-        dirty |= drain_mutation(
+        dirty |= stage_mutation(
             mutation,
             &shared,
             &mut writer,
@@ -708,13 +708,55 @@ async fn writer_loop(
     Ok(())
 }
 
-fn apply_upsert(
+/// Handle both fire-and-forget watcher traffic and acknowledged source jobs.
+/// Keep earlier successes dirty if a later operation in the same batch fails.
+fn stage_change(
+    change: SourceMutation,
+    receipt: Option<oneshot::Sender<Result<()>>>,
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
-    doc: &Document,
-) -> Result<()> {
-    shared.upsert(doc, writer)?;
-    Ok(())
+    pending: &mut PendingBatch,
+    tombstones: &HashSet<String>,
+) -> bool {
+    let mut dirty = false;
+    let mut upsert = |doc: &Document| -> Result<()> {
+        if !discard_removed_document(doc, tombstones) {
+            shared.upsert(doc, writer)?;
+            pending.upsert(doc);
+            dirty = true;
+        }
+        Ok(())
+    };
+    let result = match change {
+        SourceMutation::Upsert(doc) => upsert(&doc),
+        SourceMutation::UpsertMany(docs) => {
+            let mut result = Ok(());
+            for doc in &docs {
+                // Preserve the first error while still accepting independent documents.
+                result = result.and(upsert(doc));
+            }
+            result
+        }
+        SourceMutation::Delete { doc_id } => apply_delete(shared, writer, &doc_id).map(|()| {
+            pending.delete(doc_id);
+            dirty = true;
+        }),
+        SourceMutation::DeleteSourceInstance { instance_id } => {
+            apply_delete_source_instance(shared, writer, &instance_id, pending).map(|()| {
+                tracing::info!(
+                    "IndexService: purged all docs for source instance {}",
+                    instance_id
+                );
+                dirty = true;
+            })
+        }
+    };
+    if let Some(receipt) = receipt {
+        let _ = receipt.send(result);
+    } else if let Err(error) = result {
+        tracing::warn!(%error, "IndexService: mutation failed");
+    }
+    dirty
 }
 
 fn apply_delete(
@@ -876,13 +918,13 @@ fn apply_upsert_body(
     Ok(Some(doc))
 }
 
-fn apply_delete_source_instance(
+fn instance_ids(
     shared: &LixunIndex,
-    writer: &mut TantivyIndexWriter<TantivyDoc>,
     instance_id: &str,
-    batch: &mut PendingBatch,
-) -> Result<()> {
-    let mut removed = if batch.needs_delete_ids {
+    batch: &PendingBatch,
+    include_committed: bool,
+) -> Result<HashSet<String>> {
+    let mut ids = if include_committed {
         shared.source_doc_ids(instance_id)?
     } else {
         HashSet::new()
@@ -890,11 +932,21 @@ fn apply_delete_source_instance(
     // An upsert can have moved an existing document to a different instance.
     for (id, doc) in &batch.upserts {
         if doc.source_instance == instance_id {
-            removed.insert(id.clone());
+            ids.insert(id.clone());
         } else {
-            removed.remove(id);
+            ids.remove(id);
         }
     }
+    Ok(ids)
+}
+
+fn apply_delete_source_instance(
+    shared: &LixunIndex,
+    writer: &mut TantivyIndexWriter<TantivyDoc>,
+    instance_id: &str,
+    batch: &mut PendingBatch,
+) -> Result<()> {
+    let removed = instance_ids(shared, instance_id, batch, batch.needs_delete_ids)?;
     shared.delete_by_source_instance(instance_id, writer)?;
     for id in removed {
         batch.delete(id);
@@ -1061,6 +1113,11 @@ pub fn index_file(
     };
 
     Ok(Document {
+        relations: if is_dir {
+            Default::default()
+        } else {
+            lixun_sources::fs::file_relations(path, size, max_size)
+        },
         id: DocId(fs_doc_id(path)),
         category: Category::File,
         title: filename,
@@ -1086,7 +1143,9 @@ pub fn index_file(
     })
 }
 
-fn drain_mutation(
+/// Process pending changes identically during normal operation and shutdown.
+/// Only the live loop may force a commit or acknowledge a clean barrier early.
+fn stage_mutation(
     mutation: Mutation,
     shared: &LixunIndex,
     writer: &mut TantivyIndexWriter<TantivyDoc>,
@@ -1094,56 +1153,45 @@ fn drain_mutation(
     pending_barriers: &mut Vec<oneshot::Sender<Result<u64>>>,
     subtree_tombstones: &mut HashSet<String>,
 ) -> bool {
-    let mut dirty = false;
-    match mutation {
-        Mutation::Upsert(doc) => {
-            if !discard_removed_document(&doc, subtree_tombstones)
-                && apply_upsert(shared, writer, doc.as_ref()).is_ok()
-            {
-                pending_batch.upsert(doc.as_ref());
-            }
-            dirty = true;
-        }
-        Mutation::UpsertMany(docs) => {
-            for doc in &docs {
-                if !discard_removed_document(doc, subtree_tombstones)
-                    && apply_upsert(shared, writer, doc).is_ok()
-                {
-                    pending_batch.upsert(doc);
-                }
-                dirty = true;
-            }
-        }
-        Mutation::Delete(id) => {
-            if apply_delete(shared, writer, &id).is_ok() {
-                pending_batch.delete(id);
-            }
-            dirty = true;
+    let (change, receipt) = match mutation {
+        Mutation::ApplySource { mutation, receipt } => (mutation, Some(receipt)),
+        Mutation::Upsert(doc) => (SourceMutation::Upsert(doc), None),
+        Mutation::UpsertMany(docs) => (SourceMutation::UpsertMany(docs), None),
+        Mutation::Delete(doc_id) => (SourceMutation::Delete { doc_id }, None),
+        Mutation::DeleteSourceInstance { instance_id } => {
+            (SourceMutation::DeleteSourceInstance { instance_id }, None)
         }
         Mutation::DeleteMany(ids) => {
-            dirty |= apply_deletes(shared, writer, pending_batch, ids);
+            return apply_deletes(shared, writer, pending_batch, ids);
+        }
+        Mutation::ReconcileSource {
+            instance_id,
+            retained,
+            receipt,
+        } => {
+            let mut changed = false;
+            let result = instance_ids(shared, &instance_id, pending_batch, true).and_then(|ids| {
+                for id in ids.into_iter().filter(|id| !retained.contains(id)) {
+                    apply_delete(shared, writer, &id)?;
+                    pending_batch.delete(id);
+                    changed = true;
+                }
+                Ok(())
+            });
+            let _ = receipt.send(result);
+            return changed;
         }
         Mutation::ReconcileFiles(mut ids, policy) => {
             ids.retain(|id| {
                 id.strip_prefix("fs:")
                     .is_some_and(|p| policy.should_remove(std::path::Path::new(p)))
             });
-            dirty |= apply_deletes(shared, writer, pending_batch, ids);
+            return apply_deletes(shared, writer, pending_batch, ids);
         }
-
         Mutation::DeleteSubtree(prefix) => {
             let matched = collect_subtree_ids(shared, pending_batch, &prefix);
-            for id in matched {
-                if apply_delete(shared, writer, &id).is_ok() {
-                    pending_batch.delete(id);
-                }
-                dirty = true;
-            }
             subtree_tombstones.insert(prefix);
-        }
-        Mutation::DeleteSourceInstance { instance_id } => {
-            let _ = apply_delete_source_instance(shared, writer, &instance_id, pending_batch);
-            dirty = true;
+            return apply_deletes(shared, writer, pending_batch, matched);
         }
         Mutation::UpsertBody {
             doc_id,
@@ -1151,23 +1199,48 @@ fn drain_mutation(
             expected_mtime,
             receipt,
         } => {
-            if !id_tombstoned(&doc_id, subtree_tombstones)
-                && let Ok(Some(updated)) =
-                    apply_upsert_body(shared, writer, pending_batch, &doc_id, body, expected_mtime)
-            {
-                pending_batch.upsert(&updated);
-                pending_barriers.extend(receipt);
-                dirty = true;
+            if id_tombstoned(&doc_id, subtree_tombstones) {
+                tracing::debug!("IndexService: upsert_body dropped, subtree deleted in this batch");
+                return false;
             }
+            return match apply_upsert_body(
+                shared,
+                writer,
+                pending_batch,
+                &doc_id,
+                body,
+                expected_mtime,
+            ) {
+                Ok(Some(updated)) => {
+                    pending_batch.upsert(&updated);
+                    pending_barriers.extend(receipt);
+                    true
+                }
+                Ok(None) => false,
+                Err(error) => {
+                    tracing::warn!(%error, "IndexService: upsert_body failed");
+                    false
+                }
+            };
         }
-        Mutation::Barrier(reply) => pending_barriers.push(reply),
+        Mutation::Barrier(reply) | Mutation::CommitNow(reply) => {
+            pending_barriers.push(reply);
+            return false;
+        }
         Mutation::Applied(reply) => {
             let _ = reply.send(());
+            return false;
         }
-        Mutation::CommitNow(reply) => pending_barriers.push(reply),
-        Mutation::Shutdown => {}
-    }
-    dirty
+        Mutation::Shutdown => return false,
+    };
+    stage_change(
+        change,
+        receipt,
+        shared,
+        writer,
+        pending_batch,
+        subtree_tombstones,
+    )
 }
 
 #[cfg(test)]
@@ -1292,6 +1365,7 @@ mod tests {
     fn make_fs_doc(id: &str) -> Document {
         use lixun_core::{Action, Category, DocId};
         Document {
+            relations: Default::default(),
             id: DocId(id.to_string()),
             category: Category::File,
             title: id.rsplit('/').next().unwrap_or(id).to_string(),
@@ -1379,6 +1453,65 @@ mod tests {
         .unwrap();
         let (tx, search, handle) = spawn_writer_service(idx).unwrap();
         (tmp, tx, search, handle)
+    }
+
+    #[tokio::test]
+    async fn source_error_reaches_its_caller_and_preserves_previous_document() {
+        let (_tmp, tx, search, _handle) = fresh_writer_service();
+        let mut original = make_fs_doc("fs:/existing");
+        original.body = Some("original".into());
+        tx.apply_source(SourceMutation::Upsert(Box::new(original.clone())))
+            .await
+            .unwrap();
+        tx.commit_now().await.unwrap();
+
+        let mut invalid = original;
+        invalid.body = Some("replacement".into());
+        invalid.extra.push(lixun_core::ExtraFieldValue {
+            field: "unknown_field",
+            value: lixun_core::PluginValue::Bool(true),
+        });
+        let sink = crate::writer_sink::WriterSink::new(tx.clone());
+        let result = tokio::task::spawn_blocking(move || {
+            use lixun_sources::source::MutationSink;
+            sink.emit(SourceMutation::UpsertMany(vec![
+                make_fs_doc("fs:/valid"),
+                invalid,
+            ]))
+        })
+        .await
+        .unwrap();
+        assert!(result.unwrap_err().to_string().contains("unknown_field"));
+        tx.apply_source(SourceMutation::Delete {
+            doc_id: "fs:/unrelated".into(),
+        })
+        .await
+        .unwrap();
+        tx.commit_now().await.unwrap();
+        assert_eq!(
+            search.get_body("fs:/existing").await.unwrap().as_deref(),
+            Some("original")
+        );
+        assert!(search.all_doc_ids().await.unwrap().contains("fs:/valid"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_acknowledges_and_commits_queued_source_changes() {
+        let (_tmp, tx, search, writer) = fresh_writer_service();
+        let (receipt, applied) = oneshot::channel();
+        // Queue both messages before yielding to the single-threaded writer.
+        assert!(tx.tx.try_send(Mutation::Shutdown).is_ok());
+        assert!(
+            tx.tx
+                .try_send(Mutation::ApplySource {
+                    mutation: SourceMutation::Upsert(Box::new(make_fs_doc("fs:/queued"))),
+                    receipt,
+                })
+                .is_ok()
+        );
+        applied.await.unwrap().unwrap();
+        writer.await.unwrap().unwrap();
+        assert!(search.all_doc_ids().await.unwrap().contains("fs:/queued"));
     }
 
     #[tokio::test]

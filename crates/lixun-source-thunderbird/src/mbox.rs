@@ -179,13 +179,10 @@ pub fn parse_mbox_parts_from_bytes(bytes: &[u8], path: &Path) -> Result<Vec<Mbox
         let Ok(parsed) = mailparse::parse_mail(message_bytes) else {
             continue;
         };
-        let message_id = parsed.headers.get_first_value("Message-ID").map(|value| {
-            value
-                .trim()
-                .trim_start_matches('<')
-                .trim_end_matches('>')
-                .to_string()
-        });
+        let message_id = parsed
+            .headers
+            .get_first_value("Message-ID")
+            .map(crate::strip_angle_brackets);
         let subject = parsed.headers.get_first_value("Subject");
         // Headers are already parsed for Message-ID/Subject; reading
         // Date is the same cost. `mailparse::dateparse` yields Unix
@@ -213,11 +210,9 @@ pub fn parse_mbox_parts_from_bytes(bytes: &[u8], path: &Path) -> Result<Vec<Mbox
 
 fn strip_mbox_envelope(msg_slice: &[u8]) -> Option<(usize, &[u8])> {
     if msg_slice.starts_with(b"From ") {
-        let start = if let Some(pos) = msg_slice.windows(2).position(|window| window == b"\r\n") {
-            pos + 2
-        } else {
-            msg_slice.iter().position(|b| *b == b'\n')? + 1
-        };
+        // The envelope can use LF even when MIME headers use CRLF.
+        // Stop at the first line so the first header is never discarded.
+        let start = msg_slice.iter().position(|b| *b == b'\n')? + 1;
         return Some((start, &msg_slice[start..]));
     }
 
@@ -493,6 +488,19 @@ mod tests {
         let end = start + part.part_body_length as usize;
         let decoded = decode_bytes(&fixture[start..end], part.encoding).unwrap();
         assert_eq!(decoded, b"Hello World\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_keep_the_first_message_id() {
+        let fixture = String::from_utf8(qp_text_fixture("\r\n"))
+            .unwrap()
+            .replacen(
+                "\r\nFrom: alice@example.com\r\nSubject: Hello note\r\n",
+                "\n",
+                1,
+            );
+        let parts = parse_mbox_parts_from_bytes(fixture.as_bytes(), Path::new("box")).unwrap();
+        assert_eq!(parts[0].message_id.as_deref(), Some("qp@example.com"));
     }
 
     #[test]

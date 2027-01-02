@@ -106,6 +106,12 @@ pub(crate) fn dispatch(controller: &LauncherController, cmd: GuiCommand) -> GuiR
             controller.quit();
             GuiResponse::Ok { visible: false }
         }
+        GuiCommand::HistoryForgotten => {
+            controller.history_forgotten();
+            GuiResponse::Ok {
+                visible: controller.is_visible(),
+            }
+        }
         GuiCommand::ClearSession => {
             controller.drop_cached_session();
             GuiResponse::Ok {

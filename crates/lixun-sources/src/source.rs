@@ -59,8 +59,19 @@ pub trait MutationSink: Send + Sync {
     fn emit(&self, mutation: Mutation) -> Result<()>;
 }
 
+/// A small, complete catalog that can be read independently of the writer.
+/// Implementations must be read-only and report changes via watch_paths.
+pub trait LiveCatalog {
+    fn documents(&self) -> Result<Vec<Document>>;
+}
+
 pub trait IndexerSource: Send + Sync {
     fn kind(&self) -> &'static str;
+
+    /// Replace this instance's stale results while serving a previous generation.
+    fn live_catalog(&self) -> Option<&dyn LiveCatalog> {
+        None
+    }
 
     fn watch_paths(&self, _ctx: &SourceContext) -> Result<Vec<WatchSpec>> {
         Ok(Vec::new())
@@ -84,6 +95,24 @@ pub trait IndexerSource: Send + Sync {
     }
 
     fn reindex_full(&self, ctx: &SourceContext, sink: &dyn MutationSink) -> Result<()>;
+
+    /// Opt in only when a user can refresh this instance's indexed data.
+    /// Sources that contribute results solely at query time have no job.
+    fn supports_sync(&self) -> bool {
+        false
+    }
+
+    /// An optional resource can be absent during startup or a periodic
+    /// check. Skipping that attempt must not count as a completed refresh.
+    fn automatic_sync_available(&self) -> bool {
+        true
+    }
+
+    /// Refresh one selected instance. A source can require stricter
+    /// availability checks here than during a system-wide rebuild.
+    fn sync(&self, ctx: &SourceContext, sink: &dyn MutationSink) -> Result<()> {
+        self.reindex_full(ctx, sink)
+    }
 
     /// Sources already covered by the dedicated filesystem walk must not
     /// be rebuilt a second time via the generic registry loop.
@@ -337,6 +366,8 @@ mod tests {
             instance_id: "s1",
             state_dir: &tmp,
         };
+        assert!(!StubSource.supports_sync());
+        assert!(StubSource.automatic_sync_available());
         StubSource.reindex_full(&ctx, &sink).unwrap();
 
         let collected = sink.0.into_inner().unwrap();

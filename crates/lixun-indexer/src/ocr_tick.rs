@@ -298,22 +298,13 @@ async fn store_ocr_text<S: UpsertBodySink + ?Sized>(
 ) -> TickOutcome {
     let doc_id = row.doc_id.clone();
     let expected_mtime = row.mtime;
-    let expected_size = row.size;
     // AM-6: detect watcher-vs-worker races by re-stating the
     // file. If mtime/size changed, the bytes we just OCR'd
     // are stale — drop the result and let the watcher's next
     // reindex re-enqueue with fresh metadata.
     match tokio::fs::metadata(path).await {
         Ok(md) => {
-            let cur_mtime = filetime_secs(&md);
-            let cur_size = md.len();
-            let nanos_match = row.mtime_nanos.is_none_or(|expected| {
-                md.modified()
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                    .is_some_and(|time| time.subsec_nanos() == expected)
-            });
-            if cur_mtime == expected_mtime && cur_size == expected_size && nanos_match {
+            if row.matches_file(&md) {
                 // The enqueue-time mtime travels with the
                 // mutation so the writer can also reject the
                 // write-back if the *indexed* doc has moved on
@@ -353,21 +344,6 @@ async fn store_ocr_text<S: UpsertBodySink + ?Sized>(
             TickOutcome::StaleSkipped { doc_id }
         }
     }
-}
-
-#[cfg(unix)]
-fn filetime_secs(md: &std::fs::Metadata) -> i64 {
-    use std::os::unix::fs::MetadataExt;
-    md.mtime()
-}
-
-#[cfg(not(unix))]
-fn filetime_secs(md: &std::fs::Metadata) -> i64 {
-    md.modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Type-erased reload hook. The daemon stores its live impact

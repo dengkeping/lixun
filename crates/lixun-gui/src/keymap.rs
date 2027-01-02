@@ -284,7 +284,16 @@ pub(crate) fn install_keyboard_handler(
             }
             if gtk::prelude::RootExt::focus(&window)
                 .and_then(|widget| widget.ancestor(gtk::Popover::static_type()))
-                .is_some_and(|popup| popup.widget_name() == "saved-searches")
+                .is_some_and(|popup| {
+                    matches!(
+                        popup.widget_name().as_str(),
+                        "saved-searches"
+                            | "launcher-settings"
+                            | "forget-history"
+                            | "related-items"
+                            | "work-sessions"
+                    )
+                })
             {
                 return glib::signal::Propagation::Proceed;
             }
@@ -363,6 +372,24 @@ pub(crate) fn install_keyboard_handler(
                 || (key == gtk::gdk::Key::question && entry.text().is_empty())
             {
                 crate::window::show_shortcuts_overlay(&entry, &keybindings, &shortcuts_overlay);
+                return glib::signal::Propagation::Stop;
+            }
+            // Match both shifted and unshifted letter keysyms before
+            // the entry's input method handles the keystroke.
+            if accel_matches(crate::private_session::SHORTCUT, key.to_lower(), state) {
+                let _ = entry.activate_action("app.private-session", None);
+                return glib::signal::Propagation::Stop;
+            }
+            if accel_matches(crate::work_sessions::SHORTCUT, key.to_lower(), state) {
+                if crate::private_session::active(&entry) {
+                    status_bar.show_toast("Work sessions are unavailable in private search.");
+                } else {
+                    let _ = entry.activate_action("app.work-sessions", None);
+                }
+                return glib::signal::Propagation::Stop;
+            }
+            if accel_matches(crate::related_items::SHORTCUT, key.to_lower(), state) {
+                let _ = entry.activate_action("app.related-items", None);
                 return glib::signal::Propagation::Stop;
             }
             // quick_look_alt (default <Ctrl>space) opens Quick Look on
@@ -772,6 +799,9 @@ pub(crate) fn install_keyboard_handler(
         controller,
         move |_, key, _keycode, state| {
             if accel_matches(&keybindings.history_up, key, state) && entry.text().is_empty() {
+                if crate::private_session::active(&entry) {
+                    return glib::signal::Propagation::Stop;
+                }
                 // K9: the history list is already up — Up must not
                 // re-fire the IPC fetch and yank the cursor to row 0.
                 // The window-level handler owns navigation now.
@@ -919,6 +949,26 @@ mod tests {
     }
 
     fn accel_matches_assertions() {
+        assert!(accel_matches(
+            crate::work_sessions::SHORTCUT,
+            Key::W.to_lower(),
+            ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK,
+        ));
+        assert!(!accel_matches(
+            crate::work_sessions::SHORTCUT,
+            Key::w,
+            ModifierType::CONTROL_MASK
+        ));
+        assert!(accel_matches(
+            crate::related_items::SHORTCUT,
+            Key::R.to_lower(),
+            ModifierType::CONTROL_MASK | ModifierType::SHIFT_MASK,
+        ));
+        assert!(!accel_matches(
+            crate::related_items::SHORTCUT,
+            Key::r,
+            ModifierType::CONTROL_MASK,
+        ));
         // Bare "Down" must no longer match Ctrl+Down — that chord
         // belongs to `next_category`.
         assert!(accel_matches("Down", Key::Down, ModifierType::empty()));

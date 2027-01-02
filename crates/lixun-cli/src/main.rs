@@ -5,8 +5,8 @@ use bytes::{BufMut, BytesMut};
 use clap::{Arg, ArgMatches, Command};
 use lixun_core::SystemImpact;
 use lixun_ipc::{
-    DaemonInfo, HotkeyStatus, ImpactProfileWire, PROTOCOL_VERSION, Phase, Request, Response,
-    SemanticStatus,
+    DaemonInfo, HistoryPeriod, HistorySummary, HotkeyStatus, ImpactProfileWire, PROTOCOL_VERSION,
+    Phase, Request, Response, SemanticStatus,
 };
 use lixun_mutation::CliVerb;
 use std::path::PathBuf;
@@ -14,23 +14,13 @@ use std::str::FromStr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+mod completions;
 mod dashboard;
+mod diagnose;
+mod related;
 mod scope;
-
-const BUILTIN_VERBS: &[&str] = &[
-    "toggle",
-    "show",
-    "hide",
-    "search",
-    "reindex",
-    "status",
-    "impact",
-    "check-exclude",
-    "preview-root",
-    "clean-private-history",
-    "dashboard",
-    "hidden",
-];
+mod sessions;
+mod sources;
 
 async fn open_daemon_stream() -> Result<UnixStream> {
     let socket_path = lixun_ipc::socket_path();
@@ -166,8 +156,8 @@ fn leak_string(s: &str) -> &'static str {
     Box::leak(s.to_string().into_boxed_str())
 }
 
-fn root_command(plugin_verbs: &[CliVerb]) -> Command {
-    let mut root = Command::new("lixun-cli")
+fn root_command() -> Command {
+    Command::new(env!("CARGO_BIN_NAME"))
         .version(env!("CARGO_PKG_VERSION"))
         .about("Spotlight-like launcher for Linux")
         .subcommand_required(true)
@@ -183,6 +173,7 @@ fn root_command(plugin_verbs: &[CliVerb]) -> Command {
                     Arg::new("limit")
                         .short('l')
                         .long("limit")
+                        .help("Maximum number of results")
                         .default_value("20")
                         .value_parser(clap::value_parser!(u32)),
                 )
@@ -191,12 +182,20 @@ fn root_command(plugin_verbs: &[CliVerb]) -> Command {
                         .long("explain")
                         .action(clap::ArgAction::SetTrue)
                         .help("Print a per-hit score breakdown under each result."),
+                )
+                .arg(
+                    Arg::new("ids")
+                        .long("ids")
+                        .action(clap::ArgAction::SetTrue)
+                        .conflicts_with("explain")
+                        .help("Print tab-separated document IDs, titles and subtitles for sessions and related items."),
                 ),
         )
         .subcommand(
             Command::new("reindex").about("Trigger a reindex.").arg(
                 Arg::new("paths")
                     .num_args(0..)
+                    .value_hint(clap::ValueHint::AnyPath)
                     .value_parser(clap::value_parser!(PathBuf)),
             ),
         )
@@ -246,13 +245,37 @@ fn root_command(plugin_verbs: &[CliVerb]) -> Command {
                 .arg(
                     Arg::new("path")
                         .required(true)
+                        .value_hint(clap::ValueHint::DirPath)
                         .value_parser(clap::value_parser!(PathBuf)),
                 ),
         )
         .subcommand(
             Command::new("check-exclude")
-                .about("Check if a path would be excluded by current config.")
-                .arg(Arg::new("path").required(true).help("Path to check")),
+                .about("Explain path exclusions, indexed text, hidden results and OCR status.")
+                .arg(
+                    Arg::new("path")
+                        .required(true)
+                        .value_hint(clap::ValueHint::AnyPath)
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .help("Path to check"),
+                ),
+        )
+        .subcommand(
+            Command::new("forget")
+                .about("Preview or remove search history, clicks and learned associations.")
+                .arg(
+                    Arg::new("period")
+                        .long("period")
+                        .required(true)
+                        .value_parser(["hour", "day", "week", "all"])
+                        .help("Last hour, 24 hours, 7 days, or all time including undated queries"),
+                )
+                .arg(
+                    Arg::new("apply")
+                        .long("apply")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Remove matching records. Without this flag, only show counts"),
+                ),
         )
         .subcommand(
             Command::new("clean-private-history")
@@ -265,6 +288,10 @@ fn root_command(plugin_verbs: &[CliVerb]) -> Command {
                         .action(clap::ArgAction::SetTrue),
                 ),
         )
+        .subcommand(completions::command())
+        .subcommand(sources::command())
+        .subcommand(related::command())
+        .subcommand(sessions::command())
         .subcommand(Command::new("dashboard").about("Launch btop-style TUI dashboard"))
         .subcommand(
             Command::new("hidden")
@@ -281,12 +308,14 @@ fn root_command(plugin_verbs: &[CliVerb]) -> Command {
                                 .help("Doc id as printed by `hidden list` (e.g. fs:/home/u/x)."),
                         ),
                 ),
-        );
+        )
+}
 
+fn add_plugin_verbs(mut root: Command, plugin_verbs: &[CliVerb]) -> Command {
     for verb in plugin_verbs {
-        if BUILTIN_VERBS.contains(&verb.name.as_str()) {
+        if verb.name == "help" || root.find_subcommand(&verb.name).is_some() {
             eprintln!(
-                "warning: plugin verb '{}' shadowed by built-in; ignoring",
+                "warning: command '{}' already exists; ignoring plugin verb",
                 verb.name
             );
             continue;
@@ -321,26 +350,14 @@ fn collect_plugin_invocation(head: &str, matches: &ArgMatches) -> (Vec<String>, 
     (path, serde_json::Value::Object(args))
 }
 
-fn handle_check_exclude(path_str: &str) -> Result<()> {
-    use std::path::Path;
-
-    let config = lixun_daemon::config::Config::load()?;
-
-    let path = Path::new(path_str);
-    let mut rules = lixun_sources::exclude::lixun_self_excludes();
-    rules.extend(lixun_daemon::sources_glue::plugin_fs_excludes());
-    rules.extend(config.exclude);
-    match lixun_sources::exclude::PathPolicy::new(&config.roots, &rules, &config.exclude_regex)
-        .reason(path)
+async fn discover_plugin_verbs() -> Vec<CliVerb> {
+    // A local inspection must also work while the daemon is starting or stuck.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "check-exclude" || arg == "completions")
     {
-        Some(reason) => println!("EXCLUDED by {reason}"),
-        None => println!("NOT EXCLUDED"),
+        return Vec::new();
     }
-    Ok(())
-}
-
-#[tokio::main]
-async fn main() -> Result<()> {
     if PROTOCOL_VERSION != lixun_ipc::PROTOCOL_VERSION_LEGACY
         && let Ok(Ok(Response::Capabilities { versions, .. })) = tokio::time::timeout(
             std::time::Duration::from_millis(500),
@@ -353,7 +370,7 @@ async fn main() -> Result<()> {
             std::sync::atomic::Ordering::Relaxed,
         );
     }
-    let plugin_verbs: Vec<CliVerb> = match tokio::time::timeout(
+    match tokio::time::timeout(
         std::time::Duration::from_secs(2),
         send_request(Request::EnumeratePlugins),
     )
@@ -365,32 +382,31 @@ async fn main() -> Result<()> {
             Vec::new()
         }
         _ => Vec::new(),
-    };
+    }
+}
 
-    let cmd = root_command(&plugin_verbs);
+fn main() -> Result<()> {
+    if let Ok(shell) = std::env::var(completions::ENV) {
+        return completions::complete(&shell);
+    }
+    run()
+}
+
+#[tokio::main]
+async fn run() -> Result<()> {
+    let plugin_verbs = discover_plugin_verbs().await;
+    let cmd = add_plugin_verbs(root_command(), &plugin_verbs);
     let matches = cmd.get_matches();
     let (sub_name, sub_matches) = matches
         .subcommand()
         .expect("clap subcommand_required is set");
 
     match sub_name {
+        "completions" => completions::register(sub_matches)?,
         "toggle" => handle_response(send_request(Request::Toggle).await?, false),
         "show" => handle_response(send_request(Request::Show).await?, false),
         "hide" => handle_response(send_request(Request::Hide).await?, false),
-        "search" => {
-            let config = lixun_daemon::config::Config::load()
-                .unwrap_or_else(|_| lixun_daemon::config::Config::default());
-            let query = sub_matches
-                .get_one::<String>("query")
-                .cloned()
-                .unwrap_or_default();
-            let limit = *sub_matches
-                .get_one::<u32>("limit")
-                .unwrap_or(&config.max_results);
-            let explain = sub_matches.get_flag("explain");
-            let resp = run_search(query, limit, explain).await?;
-            handle_response(resp, false);
-        }
+        "search" => search_command(sub_matches).await?,
         "reindex" => {
             let paths: Vec<PathBuf> = sub_matches
                 .get_many::<PathBuf>("paths")
@@ -403,39 +419,21 @@ async fn main() -> Result<()> {
                 handle_response(resp, false);
             }
         }
+        "sources" => sources::run(sub_matches).await?,
+        "related" => related::run(sub_matches).await?,
+        "sessions" => sessions::run(sub_matches).await?,
         "status" => {
             let ocr_only = sub_matches.get_flag("ocr");
             let resp = send_request(Request::Status).await?;
             handle_response(resp, ocr_only);
         }
-        "impact" => {
-            let (impact_sub, impact_m) = sub_matches
-                .subcommand()
-                .expect("clap subcommand_required is set");
-            match impact_sub {
-                "get" => {
-                    let resp = send_request(Request::ImpactGet).await?;
-                    handle_impact_response(resp, ImpactRender::Get);
-                }
-                "explain" => {
-                    let resp = send_request(Request::ImpactExplain).await?;
-                    handle_impact_response(resp, ImpactRender::Explain);
-                }
-                "set" => {
-                    let level_str = impact_m
-                        .get_one::<String>("level")
-                        .expect("clap required arg")
-                        .clone();
-                    let level = SystemImpact::from_str(&level_str).map_err(|e| {
-                        anyhow::anyhow!("error: invalid level \"{}\"; {}", level_str, e)
-                    })?;
-                    let persist = impact_m.get_flag("persist");
-                    let resp = send_request(Request::ImpactSet { level, persist }).await?;
-                    handle_impact_response(resp, ImpactRender::Set);
-                }
-                other => anyhow::bail!("unknown impact subcommand: {}", other),
-            }
-        }
+        "impact" => impact_command(sub_matches).await?,
+        "forget" => tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            forget_history(sub_matches),
+        )
+        .await
+        .context("History request timed out. Check the preview again")??,
         "clean-private-history" => {
             let apply = sub_matches.get_flag("apply");
             let response = send_request(Request::CleanPrivateHistory { apply }).await?;
@@ -445,50 +443,11 @@ async fn main() -> Result<()> {
             handle_response(response, false);
         }
         "preview-root" => scope::preview(sub_matches.get_one::<PathBuf>("path").unwrap())?,
-        "check-exclude" => {
-            let path = sub_matches
-                .get_one::<String>("path")
-                .expect("clap required arg");
-            handle_check_exclude(path)?;
-        }
+        "check-exclude" => diagnose::check(sub_matches.get_one::<PathBuf>("path").unwrap())?,
         "dashboard" => {
             dashboard_main().await?;
         }
-        "hidden" => {
-            let (hidden_sub, hidden_m) = sub_matches
-                .subcommand()
-                .expect("clap subcommand_required is set");
-            match hidden_sub {
-                "list" => match send_request(Request::ListHiddenDocs).await? {
-                    Response::HiddenDocs(ids) => {
-                        if ids.is_empty() {
-                            println!("No hidden results.");
-                        } else {
-                            for id in ids {
-                                println!("{id}");
-                            }
-                        }
-                    }
-                    other => handle_response(other, false),
-                },
-                "unhide" => {
-                    let doc_id = hidden_m
-                        .get_one::<String>("doc-id")
-                        .expect("clap required arg")
-                        .clone();
-                    match send_request(Request::SetDocHidden {
-                        doc_id: doc_id.clone(),
-                        hidden: false,
-                    })
-                    .await?
-                    {
-                        Response::Ok => println!("Unhidden: {doc_id}"),
-                        other => handle_response(other, false),
-                    }
-                }
-                other => anyhow::bail!("unknown hidden subcommand: {}", other),
-            }
-        }
+        "hidden" => hidden_command(sub_matches).await?,
         other => {
             let (verb_path, args) = collect_plugin_invocation(other, sub_matches);
             let resp = send_request(Request::PluginCommand { verb_path, args }).await?;
@@ -497,6 +456,145 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn search_command(args: &ArgMatches) -> Result<()> {
+    let config = lixun_daemon::config::Config::load()
+        .unwrap_or_else(|_| lixun_daemon::config::Config::default());
+    let query = args.get_one::<String>("query").cloned().unwrap_or_default();
+    let limit = *args.get_one::<u32>("limit").unwrap_or(&config.max_results);
+    let explain = args.get_flag("explain");
+    let resp = run_search(query, limit, explain).await?;
+    if let Response::SearchChunk { hits, .. } = &resp
+        && args.get_flag("ids")
+    {
+        use dashboard::ui::sources::display;
+        for hit in hits {
+            println!(
+                "{}\t{}\t{}",
+                display(&hit.id.0),
+                display(&hit.title),
+                display(&hit.subtitle)
+            );
+        }
+    } else {
+        handle_response(resp, false);
+    }
+    Ok(())
+}
+
+async fn hidden_command(args: &ArgMatches) -> Result<()> {
+    let (hidden_sub, hidden_m) = args.subcommand().expect("clap subcommand_required is set");
+    match hidden_sub {
+        "list" => match send_request(Request::ListHiddenDocs).await? {
+            Response::HiddenDocs(ids) => {
+                if ids.is_empty() {
+                    println!("No hidden results.");
+                } else {
+                    for id in ids {
+                        println!("{id}");
+                    }
+                }
+            }
+            other => handle_response(other, false),
+        },
+        "unhide" => {
+            let doc_id = hidden_m
+                .get_one::<String>("doc-id")
+                .expect("clap required arg")
+                .clone();
+            match send_request(Request::SetDocHidden {
+                doc_id: doc_id.clone(),
+                hidden: false,
+            })
+            .await?
+            {
+                Response::Ok => println!("Unhidden: {doc_id}"),
+                other => handle_response(other, false),
+            }
+        }
+        other => anyhow::bail!("unknown hidden subcommand: {}", other),
+    }
+    Ok(())
+}
+
+async fn impact_command(args: &ArgMatches) -> Result<()> {
+    let (impact_sub, impact_m) = args.subcommand().expect("clap subcommand_required is set");
+    match impact_sub {
+        "get" => {
+            let resp = send_request(Request::ImpactGet).await?;
+            handle_impact_response(resp, ImpactRender::Get);
+        }
+        "explain" => {
+            let resp = send_request(Request::ImpactExplain).await?;
+            handle_impact_response(resp, ImpactRender::Explain);
+        }
+        "set" => {
+            let level_str = impact_m
+                .get_one::<String>("level")
+                .expect("clap required arg")
+                .clone();
+            let level = SystemImpact::from_str(&level_str)
+                .map_err(|e| anyhow::anyhow!("error: invalid level \"{}\"; {}", level_str, e))?;
+            let persist = impact_m.get_flag("persist");
+            let resp = send_request(Request::ImpactSet { level, persist }).await?;
+            handle_impact_response(resp, ImpactRender::Set);
+        }
+        other => anyhow::bail!("unknown impact subcommand: {}", other),
+    }
+    Ok(())
+}
+
+async fn forget_history(args: &ArgMatches) -> Result<()> {
+    let period = match args.get_one::<String>("period").map(String::as_str) {
+        Some("hour") => HistoryPeriod::Hour,
+        Some("day") => HistoryPeriod::Day,
+        Some("week") => HistoryPeriod::Week,
+        Some("all") => HistoryPeriod::All,
+        _ => anyhow::bail!("Choose a history period"),
+    };
+    let Response::HistoryPreview(preview) =
+        send_request(Request::PreviewHistory { period }).await?
+    else {
+        anyhow::bail!("Expected a history preview from lixund");
+    };
+    anyhow::ensure!(preview.period == period, "Unexpected history period");
+    print_history_summary(preview);
+    if !args.get_flag("apply") {
+        println!("Preview only. Use --apply to remove matching records.");
+    } else if preview.is_empty() {
+        println!("No matching records.");
+    } else {
+        let response = send_request(Request::ForgetHistory { preview }).await?;
+        anyhow::ensure!(
+            matches!(response, Response::HistoryForgotten(done) if done == preview),
+            "History removal was not confirmed. Check the preview again"
+        );
+        println!("Removed the matching records.");
+    }
+    Ok(())
+}
+
+fn print_history_summary(summary: HistorySummary) {
+    let period = match summary.period {
+        HistoryPeriod::Hour => "last hour",
+        HistoryPeriod::Day => "last 24 hours",
+        HistoryPeriod::Week => "last 7 days",
+        HistoryPeriod::All => "all time",
+    };
+    println!("Period: {period}");
+    println!("Search queries (last use): {}", summary.queries);
+    println!("Individual clicks: {}", summary.clicks);
+    println!(
+        "Whole query-result associations (last use): {}",
+        summary.associations
+    );
+    if summary.undated_kept > 0 {
+        println!(
+            "Undated queries kept: {} (included only with --period all)",
+            summary.undated_kept
+        );
+    }
 }
 
 async fn dashboard_main() -> Result<()> {
@@ -554,6 +652,7 @@ async fn dashboard_main() -> Result<()> {
                 app.push_log(line);
             }
             Event::Tick => {
+                sources::refresh_dashboard(&mut app).await;
                 if app.reindex_pending {
                     app.reindex_pending = false;
                     if let Ok(mut s) = open_daemon_stream().await {
@@ -825,7 +924,21 @@ fn handle_response(resp: Response, ocr_only: bool) {
         Response::Recents { .. } => {
             eprintln!("Error: recents response routed to built-in handler");
         }
-        // Handled inline by the `hidden` subcommand; defensive guard.
+        Response::SourceStatuses { sources } => sources::print_list(&sources),
+        Response::WorkSessions { sessions, selected } => {
+            sessions::print(&sessions, selected.as_ref())
+        }
+        Response::SessionSuggestions {
+            name,
+            items,
+            truncated,
+            ..
+        } => sessions::print_suggestions(&name, &items, truncated),
+        Response::Related { items, truncated } => related::print_items(&items, truncated),
+        Response::Comparison { lines, truncated } => related::print_comparison(&lines, truncated),
+        Response::HistoryPreview(summary) | Response::HistoryForgotten(summary) => {
+            print_history_summary(summary);
+        }
         Response::PrivateHistory {
             queries,
             clicks,
@@ -1113,6 +1226,31 @@ fn follow_dashboard_logs(
 mod tests {
     use super::*;
     use lixun_ipc::{OcrStats, SemanticWorkerState};
+
+    #[test]
+    fn work_sessions_and_id_search_are_available_without_plugins() {
+        let root = root_command();
+        root.clone().debug_assert();
+        let matches = root
+            .clone()
+            .try_get_matches_from(["lixun-cli", "sessions", "add", "Notes", "--id", "item:1"])
+            .unwrap();
+        let add = matches
+            .subcommand_matches("sessions")
+            .unwrap()
+            .subcommand_matches("add")
+            .unwrap();
+        assert_eq!(add.get_one::<String>("id").unwrap(), "item:1");
+        let matches = root
+            .try_get_matches_from(["lixun-cli", "search", "notes", "--ids"])
+            .unwrap();
+        assert!(
+            matches
+                .subcommand_matches("search")
+                .unwrap()
+                .get_flag("ids")
+        );
+    }
 
     async fn send_test_response(stream: &mut UnixStream, response: Response) {
         let (version, payload) = lixun_ipc::encode_response(&response).unwrap();

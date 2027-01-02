@@ -6,7 +6,8 @@
 //! the event path. Bound both batch size and latency. Each source finishes
 //! one batch before starting its next batch, even under continuous writes.
 
-use crate::registry::SourceRegistry;
+use crate::registry::{SourceInstance, SourceRegistry};
+use crate::source_activity::{SourceActivity, SyncJob};
 use crate::writer_sink::WriterSink;
 use anyhow::Result;
 use lixun_sources::source::{SourceContext, SourceEvent, SourceEventKind};
@@ -33,6 +34,8 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
         let specs = match inst.source.watch_paths(&ctx) {
             Ok(v) => v,
             Err(e) => {
+                inst.activity
+                    .note_error(&format!("Watch setup failed: {e}"));
                 tracing::warn!(
                     "plugin fs watcher: watch_paths({}) failed: {}",
                     inst.instance_id,
@@ -67,6 +70,9 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
                 instances_watched.insert(*idx);
             }
             Err(e) => {
+                registry.instances[*idx]
+                    .activity
+                    .note_error(&format!("Watch setup failed: {e}"));
                 tracing::warn!("plugin fs watcher: watch({:?}) failed: {}", path, e);
             }
         }
@@ -76,6 +82,20 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
         route.len(),
         instances_watched.len()
     );
+
+    // A long manual sync may hold one source's gate. Keep routing events
+    // to every other source while that worker waits for its turn.
+    let mut workers = tokio::task::JoinSet::new();
+    let mut queues = HashMap::new();
+    for &idx in &instances_watched {
+        let (tx, batches) = async_channel::bounded(1);
+        queues.insert(idx, tx);
+        workers.spawn(run_instance(
+            registry.instances[idx].clone(),
+            sink.clone(),
+            batches,
+        ));
+    }
 
     while let Some(first) = rx.recv().await {
         let batch = drain_batch(first, &mut rx).await;
@@ -89,43 +109,94 @@ pub async fn start(registry: Arc<SourceRegistry>, sink: Arc<WriterSink>) -> Resu
                 }
             }
         }
-        let mut tasks = tokio::task::JoinSet::new();
         for (idx, events) in per_instance {
+            let Some(queue) = queues.get(&idx) else {
+                continue;
+            };
             let inst = &registry.instances[idx];
-            let instance_id = inst.instance_id.clone();
-            let state_dir = inst.state_dir.clone();
-            let source = Arc::clone(&inst.source);
-            let sink = Arc::clone(&sink);
-            let event_count = events.len();
-
-            tasks.spawn_blocking(move || {
-                let ctx = SourceContext {
-                    instance_id: &instance_id,
-                    state_dir: &state_dir,
-                };
-                let result = if rescan && source.reconcile_on_startup() {
-                    source.reindex_full(&ctx, sink.as_ref())
-                } else {
-                    source.on_fs_events(&ctx, &events, sink.as_ref())
-                };
-                if let Err(e) = result {
-                    tracing::warn!(
-                        "plugin fs watcher: on_fs_events({}, {} event(s)) failed: {}",
-                        instance_id,
-                        event_count,
-                        e
-                    );
-                }
-            });
-        }
-        while let Some(result) = tasks.join_next().await {
-            if let Err(e) = result {
-                tracing::warn!("plugin fs watcher: event handler failed: {e}");
+            // The writer can be busy rebuilding a different generation.
+            // Invalidate before queuing, including coalesced rescans.
+            if inst.source.live_catalog().is_some() {
+                registry.invalidate_catalog();
+            }
+            if let Err(error) = enqueue(
+                queue,
+                &inst.activity,
+                events,
+                rescan,
+                inst.source.reconcile_on_startup(),
+            ) {
+                inst.activity.note_error(&error.to_string());
+                tracing::warn!(instance = %inst.instance_id, %error, "plugin fs watcher: batch lost");
             }
         }
     }
-
+    drop(queues);
+    while let Some(result) = workers.join_next().await {
+        result?;
+    }
     Ok(())
+}
+
+enum Batch {
+    Changes(Vec<SourceEvent>),
+    Reconcile,
+}
+
+/// The worker owns at most one active batch and one waiting batch. If
+/// another arrives before the waiting batch can run, a single full scan
+/// covers all outstanding changes for this instance, including deletions.
+fn enqueue(
+    queue: &async_channel::Sender<(Batch, SyncJob)>,
+    activity: &Arc<SourceActivity>,
+    events: Vec<SourceEvent>,
+    rescan: bool,
+    can_reconcile: bool,
+) -> Result<()> {
+    if !rescan || !can_reconcile {
+        match queue.try_send((Batch::Changes(events), activity.automatic())) {
+            Ok(()) => return Ok(()),
+            Err(async_channel::TrySendError::Full(_)) if can_reconcile => {}
+            Err(async_channel::TrySendError::Full(_)) => anyhow::bail!("Source event queue full"),
+            Err(async_channel::TrySendError::Closed(_)) => anyhow::bail!("Source watcher stopped"),
+        }
+    }
+    queue
+        .force_send((Batch::Reconcile, activity.automatic()))
+        .map_err(|_| anyhow::anyhow!("Source watcher stopped"))?;
+    Ok(())
+}
+
+async fn run_instance(
+    instance: SourceInstance,
+    sink: Arc<WriterSink>,
+    batches: async_channel::Receiver<(Batch, SyncJob)>,
+) {
+    while let Ok((batch, job)) = batches.recv().await {
+        let current = instance.clone();
+        let writer = sink.clone();
+        let result = job
+            .run(async {
+                tokio::task::spawn_blocking(move || {
+                    let ctx = SourceContext {
+                        instance_id: &current.instance_id,
+                        state_dir: &current.state_dir,
+                    };
+                    match batch {
+                        Batch::Reconcile => current.source.reindex_full(&ctx, writer.as_ref()),
+                        Batch::Changes(events) => {
+                            current.source.on_fs_events(&ctx, &events, writer.as_ref())
+                        }
+                    }
+                })
+                .await??;
+                sink.wait_for_document().await
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(instance = %instance.instance_id, %error, "plugin fs watcher: event handler failed");
+        }
+    }
 }
 
 async fn drain_batch(first: Event, rx: &mut tokio::sync::mpsc::Receiver<Event>) -> Vec<Event> {
@@ -247,6 +318,35 @@ fn create_event_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_stalled_instance_coalesces_its_backlog_into_a_scan() {
+        let stalled = Arc::new(SourceActivity::default());
+        let active = Arc::new(SourceActivity::default());
+        let (slow, pending) = async_channel::bounded(1);
+        let (fast, ready) = async_channel::bounded(1);
+        for i in 0..4 {
+            let change = SourceEvent {
+                path: PathBuf::from(i.to_string()),
+                kind: SourceEventKind::Created,
+            };
+            enqueue(&slow, &stalled, vec![change.clone()], false, true).unwrap();
+            enqueue(&fast, &active, vec![change.clone()], false, true).unwrap();
+            let (Batch::Changes(events), _) = ready.try_recv().unwrap() else {
+                panic!("unexpected scan of an unrelated source");
+            };
+            assert_eq!(events[0].path, change.path);
+        }
+        assert_eq!(stalled.snapshot().queued, 1);
+        assert!(matches!(pending.try_recv(), Ok((Batch::Reconcile, _))));
+        assert_eq!(stalled.snapshot().queued, 0);
+        assert!(stalled.snapshot().last_error.is_none());
+        assert!(pending.is_empty());
+        // A global watcher overflow also takes precedence over queued changes.
+        enqueue(&fast, &active, vec![], false, true).unwrap();
+        enqueue(&fast, &active, vec![], true, true).unwrap();
+        assert!(matches!(ready.try_recv(), Ok((Batch::Reconcile, _))));
+    }
 
     #[test]
     fn longest_prefix_picks_deepest_matching_root() {

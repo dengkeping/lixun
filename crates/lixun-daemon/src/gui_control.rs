@@ -64,6 +64,20 @@ impl GuiControl {
         self.state.lock().await.pid
     }
 
+    /// Invalidate a running launcher's history, including after CLI cleanup.
+    /// Never start a GUI for an operation on a headless profile.
+    pub async fn notify_history_forgotten(&self) {
+        let path = self.socket_path();
+        if path.exists()
+            && !matches!(
+                send_command(&path, GuiCommand::HistoryForgotten, COMMAND_TIMEOUT).await,
+                Ok(GuiResponse::Ok { .. })
+            )
+        {
+            tracing::warn!("gui_control: could not refresh launcher history");
+        }
+    }
+
     /// Send a command to the GUI process, (re)spawning if needed.
     /// Returns the `GuiResponse` from the GUI. The error variant of
     /// `GuiResponse` is NOT a transport failure — it's a semantic

@@ -75,6 +75,11 @@ package() {
   install -Dm755 "$srcdir/target/release/lixun-gui"     "$pkgdir/usr/bin/lixun-gui"
   install -Dm755 "$srcdir/target/release/lixun-preview" "$pkgdir/usr/bin/lixun-preview"
 
+  # Older pinned archives predate the completions command and its installer.
+  if [[ -f packaging/install-completions.sh ]]; then
+    bash packaging/install-completions.sh "$pkgdir"
+  fi
+
   install -Dm644 packaging/systemd/lixund.service \
     "$pkgdir/usr/lib/systemd/user/lixund.service"
   install -Dm644 packaging/desktop/app.lixun.daemon.desktop \

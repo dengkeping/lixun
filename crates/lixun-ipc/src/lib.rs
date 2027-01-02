@@ -6,6 +6,7 @@
 
 use bytes::{Buf, BufMut, BytesMut};
 use chrono::{DateTime, Utc};
+pub use lixun_core::source_status::{SourceStatus, SourceSyncState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio_util::codec::{Decoder, Encoder};
@@ -14,6 +15,11 @@ use lixun_core::{Hit, ImpactProfile, SystemImpact};
 
 pub mod gui;
 pub mod preview;
+mod work_sessions;
+pub use work_sessions::{
+    SessionSuggestion, SuggestionReason, WorkSession, WorkSessionCommand, WorkSessionEntry,
+    WorkSessionSummary, can_reopen,
+};
 
 /// JSON wire format introduced in v4. Kept as the rollback path
 /// behind the `legacy-json-ipc` feature.
@@ -567,6 +573,78 @@ pub enum Request {
         monitor: Option<String>,
         fragment: lixun_core::fragment::TextFragment,
     },
+    /// Read-only summary. Keep both commands at the end for v5 positional tags.
+    PreviewHistory {
+        period: HistoryPeriod,
+    },
+    /// Apply only if the history and deletion counts still match the preview.
+    ForgetHistory {
+        preview: HistorySummary,
+    },
+    /// Keep these at the end to preserve positional wire tags.
+    SourceStatuses,
+    /// Queue exactly one registered instance. Ok acknowledges submission.
+    SyncSource {
+        instance_id: String,
+    },
+    /// Find directly linked items, identical copies and potential revisions.
+    Related {
+        doc_id: String,
+    },
+    /// Compare two related documents using only their indexed text.
+    CompareRelated {
+        doc_id: String,
+        other_id: String,
+    },
+    /// Named groups of existing indexed documents. Keep new tags at the end.
+    WorkSessions {
+        command: WorkSessionCommand,
+    },
+}
+
+pub use lixun_core::{RelatedItem, RelationReason};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ComparisonKind {
+    Context,
+    Removed,
+    Added,
+    Gap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComparisonLine {
+    pub kind: ComparisonKind,
+    pub text: String,
+}
+
+/// Rolling history windows. Only All includes queries with no saved timestamp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HistoryPeriod {
+    Hour,
+    Day,
+    Week,
+    All,
+}
+
+/// Counts only. No queries or document identifiers cross the socket for cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistorySummary {
+    pub period: HistoryPeriod,
+    pub queries: usize,
+    pub clicks: usize,
+    pub associations: usize,
+    pub undated_kept: usize,
+    /// Inclusive end of the preview window, in Unix seconds. Applying the
+    /// preview must keep both endpoints fixed even if the clock changes.
+    pub as_of: i64,
+    pub revision: u64,
+}
+
+impl HistorySummary {
+    pub fn is_empty(&self) -> bool {
+        self.queries == 0 && self.clicks == 0 && self.associations == 0
+    }
 }
 
 /// Legacy quote-only address. Its positional representation is frozen for v5.
@@ -694,6 +772,29 @@ pub enum Response {
         queries: usize,
         clicks: usize,
         associations: usize,
+    },
+    HistoryPreview(HistorySummary),
+    HistoryForgotten(HistorySummary),
+    SourceStatuses {
+        sources: Vec<SourceStatus>,
+    },
+    Related {
+        items: Vec<RelatedItem>,
+        truncated: bool,
+    },
+    Comparison {
+        lines: Vec<ComparisonLine>,
+        truncated: bool,
+    },
+    WorkSessions {
+        sessions: Vec<WorkSessionSummary>,
+        selected: Option<WorkSession>,
+    },
+    SessionSuggestions {
+        name: String,
+        revision: u64,
+        items: Vec<SessionSuggestion>,
+        truncated: bool,
     },
 }
 
@@ -891,6 +992,198 @@ pub(crate) fn get_uid_fallback() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_groups_round_trip_in_all_codecs() {
+        let id = "item:1".to_owned();
+        let requests = [
+            Request::WorkSessions {
+                command: WorkSessionCommand::Suggest {
+                    name: "材料".into(),
+                },
+            },
+            Request::WorkSessions {
+                command: WorkSessionCommand::AddSuggested {
+                    name: "材料".into(),
+                    expected_revision: 5,
+                    doc_id: id.clone(),
+                    token: "version".into(),
+                },
+            },
+            Request::WorkSessions {
+                command: WorkSessionCommand::Add {
+                    name: "材料".into(),
+                    doc_id: id.clone(),
+                },
+            },
+            Request::WorkSessions {
+                command: WorkSessionCommand::Remove {
+                    name: "材料".into(),
+                    key: 42,
+                },
+            },
+            Request::Related { doc_id: id.clone() },
+            Request::CompareRelated {
+                doc_id: id,
+                other_id: "item:2".into(),
+            },
+        ];
+        let responses = [
+            Response::SessionSuggestions {
+                name: "材料".into(),
+                revision: 5,
+                items: vec![SessionSuggestion {
+                    doc_id: "item:2".into(),
+                    title: "Notes".into(),
+                    subtitle: "Workshop".into(),
+                    anchor_title: "Minutes".into(),
+                    reason: SuggestionReason::OpenedNearby { seconds: 70 },
+                    token: "version".into(),
+                }],
+                truncated: true,
+            },
+            Response::WorkSessions {
+                sessions: vec![WorkSessionSummary {
+                    name: "材料".into(),
+                    count: 2,
+                }],
+                selected: Some(WorkSession {
+                    revision: 5,
+                    name: "材料".into(),
+                    entries: vec![
+                        WorkSessionEntry {
+                            payload_digest: None,
+                            key: 41,
+                            hit: Some(fake_hit()),
+                            changed: true,
+                        },
+                        WorkSessionEntry {
+                            payload_digest: None,
+                            key: 42,
+                            hit: None,
+                            changed: false,
+                        },
+                    ],
+                }),
+            },
+            Response::WorkSessions {
+                sessions: Vec::new(),
+                selected: None,
+            },
+            Response::Related {
+                items: vec![RelatedItem {
+                    hit: fake_hit(),
+                    reason: RelationReason::PossibleVersion,
+                    can_compare: true,
+                }],
+                truncated: false,
+            },
+            Response::Comparison {
+                lines: vec![ComparisonLine {
+                    kind: ComparisonKind::Added,
+                    text: "新版".into(),
+                }],
+                truncated: true,
+            },
+        ];
+        for &version in SUPPORTED_VERSIONS {
+            for request in &requests {
+                let bytes = encode_request_for_version(version, request).unwrap();
+                let back = decode_request(version, &bytes).unwrap();
+                assert_eq!(
+                    serde_json::to_value(back).unwrap(),
+                    serde_json::to_value(request).unwrap()
+                );
+            }
+            for response in &responses {
+                let bytes = encode_response_for_version(version, response).unwrap();
+                let back = decode_response(version, &bytes).unwrap();
+                assert_eq!(
+                    serde_json::to_value(back).unwrap(),
+                    serde_json::to_value(response).unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn source_sync_round_trips_in_all_codecs() {
+        let status = SourceStatus {
+            instance_id: "archive-2".into(),
+            kind: "archive".into(),
+            running: true,
+            queued: 1,
+            manual: SourceSyncState::Queued,
+            last_success: Some(42),
+            last_error: Some("offline".into()),
+            last_error_at: Some(45),
+            last_failed: true,
+        };
+        for &version in SUPPORTED_VERSIONS {
+            let bytes = encode_request_for_version(version, &Request::SourceStatuses).unwrap();
+            assert!(matches!(
+                decode_request(version, &bytes).unwrap(),
+                Request::SourceStatuses
+            ));
+            let req = Request::SyncSource {
+                instance_id: status.instance_id.clone(),
+            };
+            let bytes = encode_request_for_version(version, &req).unwrap();
+            assert!(
+                matches!(decode_request(version, &bytes).unwrap(), Request::SyncSource { instance_id } if instance_id == status.instance_id)
+            );
+            let resp = Response::SourceStatuses {
+                sources: vec![status.clone()],
+            };
+            let bytes = encode_response_for_version(version, &resp).unwrap();
+            assert!(
+                matches!(decode_response(version, &bytes).unwrap(), Response::SourceStatuses { sources } if sources == [status.clone()])
+            );
+        }
+    }
+
+    #[test]
+    fn history_preview_and_confirmation_round_trip_in_all_codecs() {
+        let preview = HistorySummary {
+            period: HistoryPeriod::Week,
+            queries: 2,
+            clicks: 4,
+            associations: 3,
+            undated_kept: 1,
+            as_of: 1_800_000_000,
+            revision: u64::MAX,
+        };
+        for &version in SUPPORTED_VERSIONS {
+            let bytes = encode_request_for_version(
+                version,
+                &Request::PreviewHistory {
+                    period: preview.period,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                decode_request(version, &bytes).unwrap(),
+                Request::PreviewHistory {
+                    period: HistoryPeriod::Week
+                }
+            ));
+            let bytes =
+                encode_request_for_version(version, &Request::ForgetHistory { preview }).unwrap();
+            assert!(
+                matches!(decode_request(version, &bytes).unwrap(), Request::ForgetHistory { preview: value } if value == preview)
+            );
+            let bytes =
+                encode_response_for_version(version, &Response::HistoryPreview(preview)).unwrap();
+            assert!(
+                matches!(decode_response(version, &bytes).unwrap(), Response::HistoryPreview(value) if value == preview)
+            );
+            let bytes =
+                encode_response_for_version(version, &Response::HistoryForgotten(preview)).unwrap();
+            assert!(
+                matches!(decode_response(version, &bytes).unwrap(), Response::HistoryForgotten(value) if value == preview)
+            );
+        }
+    }
 
     #[test]
     fn terminal_search_errors_keep_epoch_in_every_codec() {

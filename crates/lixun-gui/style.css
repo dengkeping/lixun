@@ -401,6 +401,109 @@ popover.menu modelbutton:hover {
     background-color: rgba(255, 255, 255, 0.08);
 }
 
+/* The system list and editor may use a different colour scheme from
+   the launcher. Keep text, selection and focus on the same palette. */
+popover.item-panel > contents,
+popover.item-panel list,
+popover.item-panel textview,
+popover.item-panel textview text {
+    background: var(--lixun-surface);
+    color: var(--lixun-on-surface);
+    caret-color: var(--lixun-on-surface);
+}
+
+popover.item-panel > contents {
+    padding: 12px;
+}
+
+popover.item-panel scrolledwindow {
+    border: 1px solid var(--lixun-outline-variant);
+    border-radius: 6px;
+}
+
+popover.item-panel list row {
+    background: transparent;
+    color: var(--lixun-on-surface);
+}
+
+popover.item-panel list row:hover {
+    background: alpha(var(--lixun-primary), 0.09);
+}
+
+popover.item-panel list row:selected,
+popover.item-panel textview text selection {
+    background: color-mix(in srgb, var(--lixun-surface), var(--lixun-primary) 18%);
+    color: var(--lixun-on-surface);
+}
+
+popover.item-panel list row:selected {
+    box-shadow: inset 3px 0 var(--lixun-primary);
+}
+
+popover.item-panel list row:focus-visible,
+popover.item-panel scrolledwindow:focus-within {
+    outline: 1px solid var(--lixun-primary);
+    outline-offset: -1px;
+}
+
+popover.item-panel .removed {
+    color: color-mix(in srgb, var(--lixun-error), var(--lixun-on-surface) 45%);
+}
+
+popover.item-panel .added {
+    color: color-mix(in srgb, var(--lixun-primary), var(--lixun-on-surface) 25%);
+}
+
+popover.item-panel button {
+    background: alpha(var(--lixun-primary), 0.09);
+    color: var(--lixun-on-surface);
+    border: 1px solid var(--lixun-outline-variant);
+    box-shadow: none;
+    text-shadow: none;
+}
+
+popover.item-panel button:hover,
+popover.item-panel button:focus-visible {
+    background: alpha(var(--lixun-primary), 0.18);
+    border-color: var(--lixun-primary);
+}
+
+popover.item-panel button:focus-visible {
+    outline: 2px solid var(--lixun-primary);
+    outline-offset: 1px;
+}
+
+popover.item-panel button:disabled {
+    background: transparent;
+    color: var(--lixun-on-surface-variant);
+}
+
+#work-sessions list row {
+    padding: 8px 10px;
+}
+
+#work-sessions entry {
+    background: alpha(var(--lixun-primary), 0.04);
+    color: var(--lixun-on-surface);
+    border: 1px solid var(--lixun-outline-variant);
+    box-shadow: none;
+    caret-color: var(--lixun-primary);
+}
+
+#work-sessions entry:focus-within {
+    border-color: var(--lixun-primary);
+}
+
+#work-sessions entry placeholder {
+    color: var(--lixun-on-surface-variant);
+}
+
+#work-sessions entry text selection,
+.lixun-entry text selection {
+    background: color-mix(in srgb, var(--lixun-surface), var(--lixun-primary) 32%);
+    color: var(--lixun-on-surface);
+}
+
 /* ----- Show / hide transitions ----- */
 @keyframes lixun-fade-slide-in {
     from {

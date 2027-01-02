@@ -342,11 +342,6 @@ fn encode_frame(req: &Request) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-#[allow(dead_code)]
-pub(crate) fn send_record_query(q: &str) {
-    send_request_fire_and_forget(&Request::RecordQuery { q: q.to_string() });
-}
-
 /// One-shot request/response round-trip over a fresh connection with
 /// a 500 ms read bound. Shared core of every side-channel fetch
 /// (history, status, recents, claimed prefixes): a wedged or
@@ -433,6 +428,14 @@ fn fetch_async<T: Send + 'static>(
             on_done(value);
         }
     });
+}
+
+/// One-shot requests for interactive panels, including slower index reads.
+pub(crate) fn request_async(request: Request, on_done: impl FnOnce(Option<Response>) + 'static) {
+    fetch_async(
+        move || one_shot_with_timeout(&request, Duration::from_secs(10)),
+        on_done,
+    );
 }
 
 pub(crate) fn request_search_history(limit: u32) -> Vec<String> {

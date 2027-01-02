@@ -8,6 +8,7 @@ pub mod reindex_controls;
 pub mod results_list;
 pub mod services_panel;
 pub mod socket_panel;
+pub(crate) mod sources;
 
 pub use index_stats::render_index_stats;
 pub use legend::render_legend;
@@ -41,6 +42,10 @@ use ratatui::{
 /// └─────────────────────────────────────────────────────────┘
 /// ```
 pub fn render_dashboard(frame: &mut Frame, app: &mut App) {
+    if app.sources.is_open() {
+        sources::render(frame, &mut app.sources);
+        return;
+    }
     let main_chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([

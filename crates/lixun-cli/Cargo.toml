@@ -9,16 +9,19 @@ name = "lixun-cli"
 path = "src/main.rs"
 
 [dependencies]
+lixun-index = { path = "../lixun-index" }
 lixun-extract = { path = "../lixun-extract" }
 walkdir.workspace = true
 lixun-core = { path = "../lixun-core" }
 lixun-ipc = { path = "../lixun-ipc" }
 lixun-mutation = { path = "../lixun-mutation" }
+lixun-preview = { path = "../lixun-preview" }
 lixun-sources = { path = "../lixun-sources" }
 lixun-daemon = { path = "../lixun-daemon" }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -33,7 +36,6 @@ crossterm = { version = "0.28", features = ["event-stream"] }
 futures = "0.3"
 
 [dev-dependencies]
-lixun-index = { path = "../lixun-index" }
 lixun-indexer = { path = "../lixun-indexer" }
 lixun-sources = { path = "../lixun-sources" }
 tempfile = "3"

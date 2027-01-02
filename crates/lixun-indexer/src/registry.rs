@@ -1,17 +1,23 @@
+use crate::source_activity::SourceActivity;
+use lixun_core::source_status::SourceStatus;
 use lixun_core::{PluginFieldSpec, RowMenuDef};
 use lixun_mutation::{AnnHandle, CliManifest, CliVerb, DocStore, MutationBroadcaster};
 use lixun_sources::IndexerSource;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
+#[derive(Clone)]
 pub struct SourceInstance {
+    pub activity: Arc<SourceActivity>,
     pub instance_id: String,
     pub state_dir: PathBuf,
     pub source: Arc<dyn IndexerSource>,
 }
 
 pub struct SourceRegistry {
+    catalog_revision: AtomicU64,
     pub instances: Vec<SourceInstance>,
     private_history_prefixes: Vec<(&'static str, Option<char>)>,
     pub plugin_fields_by_kind: BTreeMap<&'static str, &'static [PluginFieldSpec]>,
@@ -20,6 +26,7 @@ pub struct SourceRegistry {
 impl SourceRegistry {
     pub fn new() -> Self {
         Self {
+            catalog_revision: AtomicU64::new(0),
             instances: Vec::new(),
             private_history_prefixes: lixun_sources::inventory::iter::<
                 lixun_sources::PluginFactoryEntry,
@@ -29,6 +36,48 @@ impl SourceRegistry {
                 .collect(),
             plugin_fields_by_kind: BTreeMap::new(),
         }
+    }
+
+    pub(crate) fn catalog_revision(&self) -> u64 {
+        self.catalog_revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn invalidate_catalog(&self) {
+        self.catalog_revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn statuses(&self) -> Vec<SourceStatus> {
+        self.instances
+            .iter()
+            .filter(|inst| inst.source.supports_sync())
+            .map(|inst| SourceStatus {
+                instance_id: inst.instance_id.clone(),
+                kind: inst.source.kind().to_owned(),
+                ..inst.activity.snapshot()
+            })
+            .collect()
+    }
+
+    pub fn sync_target(&self, id: &str) -> anyhow::Result<&SourceInstance> {
+        anyhow::ensure!(!id.trim().is_empty(), "Missing source instance id");
+        let mut matches = self.instances.iter().filter(|inst| inst.instance_id == id);
+        let inst = matches
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Unknown source instance"))?;
+        anyhow::ensure!(matches.next().is_none(), "Ambiguous source instance id");
+        anyhow::ensure!(
+            inst.source.supports_sync(),
+            "This source does not support synchronization"
+        );
+        Ok(inst)
+    }
+
+    pub(crate) fn file_activity(&self) -> Arc<SourceActivity> {
+        self.instances
+            .iter()
+            .find(|inst| inst.source.uses_filesystem_indexer())
+            .map(|inst| inst.activity.clone())
+            .unwrap_or_default()
     }
 
     pub fn private_query(&self, query: &str) -> bool {
@@ -151,6 +200,7 @@ impl SourceRegistry {
         let state_dir = state_dir_root.join(kind).join(&instance_id);
         let _ = std::fs::create_dir_all(&state_dir);
         self.instances.push(SourceInstance {
+            activity: Arc::default(),
             instance_id,
             state_dir,
             source,

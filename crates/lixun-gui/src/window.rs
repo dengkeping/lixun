@@ -21,6 +21,7 @@ use crate::factory::{
     add_css_class, clear_cached_hits, create_list_factory, update_results, with_cached_hits,
 };
 use crate::ipc::{IpcClient, fetch_claimed_prefixes, start_ipc_thread};
+use crate::private_session;
 use crate::status::StatusBar;
 use lixun_core::{DocId, Hit};
 
@@ -206,6 +207,7 @@ pub(crate) struct LauncherController {
     max_results: u32,
     last_requested_limit: std::rc::Rc<std::cell::Cell<u32>>,
     visits: std::rc::Rc<crate::saved_searches::Visits>,
+    pub(crate) work_sessions: glib::WeakRef<gtk::Popover>,
     /// True when the user has explicitly moved the cursor off the
     /// top row (↑ / ↓ / click). The
     /// response poller only preserves selection by DocId when this
@@ -272,6 +274,17 @@ pub(crate) struct LauncherController {
 impl LauncherController {
     pub(crate) fn rows_current(&self) -> bool {
         self.activation.current()
+    }
+
+    pub(crate) fn selected_result(&self) -> Option<Hit> {
+        if !self.rows_current() {
+            return None;
+        }
+        self.selection
+            .selected_item()
+            .and_downcast::<gtk::StringObject>()
+            .filter(|id| !crate::factory::is_synthetic_doc_id(id.string().as_str()))
+            .and_then(|id| crate::factory::cached_hit_by_id(id.string().as_str()))
     }
 
     pub(crate) fn defer_primary(&self) {
@@ -364,8 +377,12 @@ impl LauncherController {
         true
     }
 
-    /// A dismissal keeps the current query and selection in the live model.
+    /// Ordinary dismissal keeps the current query and selection. A private
+    /// session survives only a temporary soft_hide for a preview.
     pub(crate) fn hide(&self) -> bool {
+        if private_session::active(&self.entry) {
+            return self.clear_and_hide();
+        }
         // Reset the flag WITHOUT dismissing the preview: sending
         // PreviewHide on this path would tear down a preview that is
         // still wanted (user-driven dismissals go through
@@ -453,7 +470,10 @@ impl LauncherController {
     /// frecency order IS the ranking.
     pub(crate) fn maybe_show_recents(&self) {
         const RECENTS_LIMIT: u32 = 8;
-        if !self.show_recents_enabled || !self.entry.text().is_empty() {
+        if !self.show_recents_enabled
+            || !self.entry.text().is_empty()
+            || private_session::active(&self.entry)
+        {
             return;
         }
         let epoch = self.session_epoch.load(Ordering::SeqCst);
@@ -762,6 +782,50 @@ impl LauncherController {
     pub(crate) fn clear_session(&self) {
         self.session_epoch.fetch_add(1, Ordering::SeqCst);
         self.scrub_ui();
+        if private_session::active(&self.entry) {
+            private_session::set_active(&self.entry, false);
+        }
+    }
+
+    pub(crate) fn history_forgotten(&self) {
+        // Suggestions can show past selections even during an active search.
+        // Closing the panel also discards any outstanding reply.
+        if let Some(pop) = self.work_sessions.upgrade() {
+            pop.popdown();
+        }
+        // Only an empty entry can show history or Recents. Invalidate their
+        // outstanding replies without disturbing an active search or privacy.
+        if self.entry.enables_undo() {
+            self.entry.set_enable_undo(false);
+            self.entry.set_enable_undo(true);
+        }
+        if self.entry.text().is_empty() {
+            self.dismiss_active_preview();
+            self.session_epoch.fetch_add(1, Ordering::SeqCst);
+            self.scrub_ui();
+            if self.is_visible() {
+                self.maybe_show_recents();
+            }
+        }
+        if self.is_visible() {
+            self.status.show_toast("History removed");
+        }
+    }
+
+    fn toggle_private_session(&self) {
+        if !self.is_visible() {
+            return;
+        }
+        self.dismiss_active_preview();
+        if private_session::active(&self.entry) {
+            self.clear_session();
+            self.maybe_show_recents();
+        } else {
+            self.session_epoch.fetch_add(1, Ordering::SeqCst);
+            private_session::set_active(&self.entry, true);
+            self.scrub_ui();
+        }
+        self.entry.grab_focus();
     }
 
     /// Return every piece of transient UI to the "blank launcher"
@@ -773,6 +837,7 @@ impl LauncherController {
         self.enable_results();
         self.user_selected_override.set(false);
         self.history_mode.set(false);
+        self.visits.clear();
 
         if let Some(id) = self.pending_debounce.borrow_mut().take() {
             id.remove();
@@ -793,6 +858,10 @@ impl LauncherController {
         self.scrolled.set_vexpand(false);
         self.chips.container.set_visible(false);
         self.status.hide();
+        if private_session::active(&self.entry) {
+            // Release the web-search button's captured query as well.
+            self.status.clear();
+        }
 
         self.last_query.borrow_mut().clear();
     }
@@ -1147,7 +1216,7 @@ pub(crate) fn show_shortcuts_overlay(
         p.popdown();
         return;
     }
-    let rows: [(&str, String); 16] = [
+    let rows = [
         ("Open", accel_display(&kb.primary_action)),
         ("Open result 1\u{2026}9", "Alt+1\u{2026}9".to_string()),
         ("Secondary action", accel_display(&kb.secondary_action)),
@@ -1156,12 +1225,21 @@ pub(crate) fn show_shortcuts_overlay(
         ("Copy", accel_display(&kb.copy)),
         ("Row actions menu", accel_display(&kb.actions_menu)),
         ("Get info", accel_display(&kb.info)),
+        (
+            "Related items",
+            accel_display(crate::related_items::SHORTCUT),
+        ),
+        (
+            "Work sessions",
+            accel_display(crate::work_sessions::SHORTCUT),
+        ),
         ("Next result", accel_display(&kb.next_result)),
         ("Previous result", accel_display(&kb.previous_result)),
         ("Next category", accel_display(&kb.next_category)),
         ("Previous category", accel_display(&kb.previous_category)),
         ("Filter: all", accel_display(&kb.filter_all)),
         ("History", accel_display(&kb.history_up)),
+        ("Private session", accel_display(private_session::SHORTCUT)),
         ("Reset position", accel_display(&kb.reset_gui_position)),
         ("Close", accel_display(&kb.close)),
     ];
@@ -1258,12 +1336,23 @@ fn popup_settings_menu(
     semantic_live: &SemanticUiState,
     semantic_configured: bool,
     ocr_enabled: bool,
+    open: std::rc::Rc<std::cell::Cell<u32>>,
 ) {
     let menu = gtk::PopoverMenu::from_model(None::<&gtk::gio::MenuModel>);
+    menu.set_widget_name("launcher-settings");
     let menu_model = gtk::gio::Menu::new();
 
+    let private_label = if private_session::active(entry) {
+        "End private session"
+    } else {
+        "Private session"
+    };
+    menu_model.append(Some(private_label), Some("app.private-session"));
+    menu_model.append(Some("Work sessions…"), Some("app.work-sessions"));
+    menu_model.append(Some("Related items…"), Some("app.related-items"));
     menu_model.append(Some("Quote collections…"), Some("app.collections"));
     menu_model.append(Some("Saved searches…"), Some("app.saved-searches"));
+    menu_model.append(Some("Forget history…"), Some("app.forget-history"));
     menu_model.append(Some("Relaunch Daemon"), Some("app.relaunch"));
 
     // Label from LIVE daemon status when available (F6): config-
@@ -1287,6 +1376,14 @@ fn popup_settings_menu(
 
     menu.set_menu_model(Some(&menu_model));
     menu.set_parent(entry);
+    open.set(open.get() + 1);
+    menu.connect_closed(move |menu| {
+        open.set(open.get().saturating_sub(1));
+        // GTK closes the menu before resolving the selected app action.
+        // Keep the widget attached until that dispatch has completed.
+        let menu = menu.clone();
+        glib::idle_add_local_once(move || menu.unparent());
+    });
     let rect = gtk::gdk::Rectangle::new(0, entry.height(), 1, 1);
     menu.set_pointing_to(Some(&rect));
     menu.popup();
@@ -1456,9 +1553,17 @@ pub(crate) fn build_window(
     // The settings menu opens from two affordances: right-click over
     // the logo area (x < 60) and a plain click on the logo icon
     // itself (the icon is activatable above).
-    install_settings_menu_gestures(&entry, &semantic_ui, semantic_configured, ocr_enabled);
+    let row_popover_open = std::rc::Rc::new(std::cell::Cell::new(0));
+    install_settings_menu_gestures(
+        &entry,
+        &semantic_ui,
+        semantic_configured,
+        ocr_enabled,
+        row_popover_open.clone(),
+    );
 
     vbox.append(&entry);
+    vbox.append(&private_session::indicator(&entry));
 
     let current_category: CategoryFilter = std::rc::Rc::new(std::cell::Cell::new(None));
     let chips = build_category_chips(&current_category, &daemon_config.keybindings);
@@ -1532,8 +1637,6 @@ pub(crate) fn build_window(
     // (K11 — see RowFactoryCtx::popover_open).
     let user_selected_override: std::rc::Rc<std::cell::Cell<bool>> =
         std::rc::Rc::new(std::cell::Cell::new(false));
-    let row_popover_open: std::rc::Rc<std::cell::Cell<u32>> =
-        std::rc::Rc::new(std::cell::Cell::new(0));
     let keybindings_rc = std::rc::Rc::new(daemon_config.keybindings.clone());
 
     let activation = std::rc::Rc::new(ResultActivation::default());
@@ -1646,6 +1749,7 @@ pub(crate) fn build_window(
         just_showed_until: std::rc::Rc::clone(&just_showed_until),
         filter: filter.clone(),
         visits: visits.clone(),
+        work_sessions: glib::WeakRef::new(),
         last_requested_limit: last_requested_limit.clone(),
         show_recents_enabled: daemon_config.gui.show_recents,
         ipc: ipc.clone(),
@@ -1664,6 +1768,15 @@ pub(crate) fn build_window(
     });
 
     install_launcher_actions(app, &controller);
+    crate::forget_history::install(app, &entry, row_popover_open.clone(), &controller);
+    crate::work_sessions::install(app, &entry, row_popover_open.clone(), &controller);
+    crate::related_items::install(
+        app,
+        &entry,
+        row_popover_open.clone(),
+        &controller,
+        &status_bar,
+    );
     install_settings_actions(app, &status_bar, daemon_config.ocr.enabled);
 
     install_response_handler(
@@ -1760,6 +1873,11 @@ pub(crate) fn build_window(
 }
 
 fn install_launcher_actions(app: &gtk::Application, controller: &std::rc::Rc<LauncherController>) {
+    let private = gio::SimpleAction::new("private-session", None);
+    let private_controller = controller.clone();
+    private.connect_activate(move |_, _| private_controller.toggle_private_session());
+    app.add_action(&private);
+
     let preview_action = gio::SimpleAction::new("preview-result", Some(glib::VariantTy::STRING));
     let preview_controller = std::rc::Rc::downgrade(controller);
     preview_action.connect_activate(move |_, target| {
@@ -2261,11 +2379,14 @@ impl SearchResultsView {
             };
         crate::factory::cache_explanations(explanation_map);
         let mut hits = hits;
-        let saved = self.visits.pending(epoch);
+        let private = private_session::active(&self.controller.entry);
+        let saved = !private && self.visits.pending(epoch);
         // An empty final result supersedes provisional hits too. Transport
         // failures arrive separately and cannot be mistaken for zero hits.
         self.pending_hits.borrow_mut().clear();
-        self.visits.remember(epoch, &hits);
+        if !private {
+            self.visits.remember(epoch, &hits);
+        }
         if saved {
             let view = self.clone();
             glib::spawn_future_local(async move {
@@ -2740,7 +2861,9 @@ fn install_entry_handler(
                 let timer_id =
                     glib::timeout_add_local_once(Duration::from_millis(120), move || {
                         *timer_slot.borrow_mut() = None;
-                        status_for_debounce.show_loading();
+                        if epoch.load(Ordering::SeqCst) == epoch_snapshot {
+                            status_for_debounce.show_loading();
+                        }
                     });
                 *loading_timer_for_debounce.borrow_mut() = Some(timer_id);
             }
@@ -3247,7 +3370,7 @@ fn install_focus_controller(
         tracing::info!("gui: focus_ctrl ENTER, calling entry.grab_focus()");
         entry_for_focus_enter.grab_focus();
     });
-    focus_ctrl.connect_leave(move |_| {
+    focus_ctrl.connect_leave(move |focus| {
         tracing::info!("gui: focus_ctrl LEAVE fired, just_showed_until check");
         if Instant::now() < just_showed_for_leave.get() {
             tracing::info!("gui: spurious leave during show transition, ignored");
@@ -3282,8 +3405,22 @@ fn install_focus_controller(
             );
             return;
         }
-        tracing::info!("gui: focus_ctrl LEAVE → controller.hide()");
-        controller_for_leave.hide();
+        // On Wayland a click on the entry icon can briefly move focus
+        // before GTK reports the menu opening. Let that event finish
+        // before dismissing the launcher and clearing a private session.
+        let focus = focus.clone();
+        let controller = controller_for_leave.clone();
+        let popovers = popover_open_for_leave.clone();
+        glib::idle_add_local_once(move || {
+            if !focus.contains_focus()
+                && popovers.get() == 0
+                && !controller.preview_mode_active()
+                && controller.is_visible()
+                && Instant::now() >= controller.just_showed_until.get()
+            {
+                controller.hide();
+            }
+        });
     });
     window.add_controller(focus_ctrl);
 }
@@ -3303,10 +3440,12 @@ fn install_settings_menu_gestures(
     semantic_ui: &SemanticUiState,
     semantic_configured: bool,
     ocr_enabled: bool,
+    open: std::rc::Rc<std::cell::Cell<u32>>,
 ) {
     let entry_for_menu = entry.clone();
     let semantic_ui_for_gesture = std::rc::Rc::clone(semantic_ui);
     let gesture = gtk::GestureClick::new();
+    let open_for_gesture = open.clone();
     gesture.set_button(3);
     gesture.connect_pressed(move |_gesture, _n_press, x, _y| {
         if x < 60.0 {
@@ -3315,6 +3454,7 @@ fn install_settings_menu_gestures(
                 &semantic_ui_for_gesture,
                 semantic_configured,
                 ocr_enabled,
+                open_for_gesture.clone(),
             );
         }
     });
@@ -3328,6 +3468,7 @@ fn install_settings_menu_gestures(
                 &semantic_ui_for_icon,
                 semantic_configured,
                 ocr_enabled,
+                open.clone(),
             );
         }
     });

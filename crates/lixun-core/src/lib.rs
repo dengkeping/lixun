@@ -7,8 +7,11 @@ pub mod embedded;
 pub mod fragment;
 pub mod impact;
 pub mod paths;
+mod relations;
+pub mod source_status;
 
 pub use impact::{ImpactProfile, SystemImpact};
+pub use relations::{RelatedItem, RelationKeys, RelationReason};
 
 /// True when the query uses tantivy query-parser syntax (exclusion,
 /// phrase quotes, field scoping, boolean operators). Such queries
@@ -167,7 +170,7 @@ impl RankingConfig {
 pub struct DocId(pub String);
 
 /// Action to perform on a hit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Action {
     /// Launch an application.
     ///
@@ -255,6 +258,26 @@ pub enum Action {
     /// payload IS the answer (a computed value, a snippet): the host
     /// copies verbatim without knowing which plugin produced it.
     CopyText { text: String },
+}
+
+/// Restrict group launches to document-opening primitives. In particular,
+/// a saved identifier must never become a runnable command after a reindex.
+pub fn can_reopen(action: &Action) -> bool {
+    match action {
+        Action::OpenFile { path } => path.is_absolute(),
+        Action::OpenEmbedded {
+            container, length, ..
+        } => container.is_absolute() && *length != 0,
+        Action::OpenUri { uri } => uri.split_once(':').is_some_and(|(scheme, target)| {
+            !target.is_empty()
+                && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+                && !uri.chars().any(char::is_control)
+        }),
+        _ => false,
+    }
 }
 
 fn deserialize_exec_string_or_vec<'de, D>(d: D) -> Result<Vec<String>, D::Error>
@@ -528,6 +551,7 @@ pub struct Document {
     /// Used to purge all docs from a removed/disabled source instance.
     pub source_instance: String,
     pub extra: Vec<ExtraFieldValue>,
+    pub relations: RelationKeys,
     pub secondary_action: Option<Action>,
     /// MIME type inferred from file extension or content. Used by semantic
     /// worker to classify documents into text/image/skip channels.

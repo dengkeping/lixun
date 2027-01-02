@@ -62,27 +62,6 @@ impl MutationSink for WriterSink {
     /// `spawn_blocking` closures). Nesting `block_on` here is safe
     /// because the caller is not itself driving async tasks.
     fn emit(&self, mutation: SrcMutation) -> Result<()> {
-        let tx = self.tx.clone();
-        self.runtime.block_on(async move {
-            match mutation {
-                SrcMutation::Upsert(boxed) => {
-                    tx.send(IndexMutation::UpsertMany(vec![*boxed])).await?;
-                }
-                SrcMutation::UpsertMany(docs) => {
-                    if !docs.is_empty() {
-                        tx.send(IndexMutation::UpsertMany(docs)).await?;
-                    }
-                }
-                SrcMutation::Delete { doc_id } => {
-                    tx.send(IndexMutation::DeleteMany(vec![doc_id])).await?;
-                }
-                SrcMutation::DeleteSourceInstance { instance_id } => {
-                    tx.send(IndexMutation::DeleteSourceInstance { instance_id })
-                        .await?;
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        })?;
-        Ok(())
+        self.runtime.block_on(self.tx.apply_source(mutation))
     }
 }

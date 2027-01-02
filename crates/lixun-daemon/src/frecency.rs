@@ -11,7 +11,9 @@
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
+use std::ops::RangeInclusive;
 use std::path::Path;
 
 const MAX_VISITS_PER_DOC: usize = 10;
@@ -36,6 +38,26 @@ struct FrecencyRecord {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FrecencyStore {
     records: HashMap<String, FrecencyRecord>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Nearby {
+    pub anchor: String,
+    pub doc_id: String,
+    pub seconds: u32,
+}
+
+/// Only the preceding and following anchor visits can minimize the gap.
+/// Prefer the newer pair on a tie, then the first item in session order.
+fn closest(times: &[(i64, usize)], ts: i64) -> Option<(u32, Reverse<i64>, usize)> {
+    let split = times.partition_point(|&(time, _)| time < ts);
+    times[split.saturating_sub(1)..(split + 1).min(times.len())]
+        .iter()
+        .filter_map(|&(time, index)| {
+            let gap = time.abs_diff(ts);
+            (gap <= 15 * 60).then_some((gap as u32, Reverse(time.max(ts)), index))
+        })
+        .min()
 }
 
 /// Firefox-style age bucket weights (plan D3). Future-dated timestamps
@@ -110,6 +132,23 @@ impl FrecencyStore {
         before - self.records.len()
     }
 
+    /// Count visits individually so a partial cleanup keeps older clicks
+    /// on the same document and their contribution to ranking.
+    pub fn forget(&mut self, range: Option<RangeInclusive<i64>>) -> usize {
+        let mut removed = 0;
+        self.records.retain(|_, record| {
+            let before = record.visits.len();
+            record.visits.retain(|visit| {
+                range
+                    .as_ref()
+                    .is_some_and(|period| !period.contains(&visit.ts))
+            });
+            removed += before - record.visits.len();
+            !record.visits.is_empty()
+        });
+        removed
+    }
+
     pub fn record_click(&mut self, doc_id: &str, now: i64) {
         let record = self.records.entry(doc_id.to_string()).or_default();
         record.visits.push_back(VisitEntry {
@@ -119,6 +158,66 @@ impl FrecencyStore {
         while record.visits.len() > MAX_VISITS_PER_DOC {
             record.visits.pop_front();
         }
+    }
+
+    /// Use individual clicks from the last week, never the accumulated score.
+    /// Retain only the best distinct candidates before consulting the index.
+    pub(super) fn nearby(
+        &self,
+        anchors: &[String],
+        exclude: impl Fn(&str) -> bool,
+        now: i64,
+        limit: usize,
+    ) -> (Vec<Nearby>, bool) {
+        let window = now.saturating_sub(7 * SECONDS_PER_DAY)..=now;
+        let mut times = Vec::new();
+        for (index, id) in anchors.iter().enumerate() {
+            if let Some(record) = self.records.get(id) {
+                times.extend(
+                    record
+                        .visits
+                        .iter()
+                        .filter(|v| window.contains(&v.ts))
+                        .map(|v| (v.ts, index)),
+                );
+            }
+        }
+        if times.is_empty() {
+            return (vec![], false);
+        }
+        times.sort_unstable();
+        times.dedup_by_key(|v| v.0);
+
+        let mut best = BinaryHeap::new();
+        let mut truncated = false;
+        for (id, record) in &self.records {
+            if exclude(id) {
+                continue;
+            }
+            let pair = record
+                .visits
+                .iter()
+                .filter(|v| window.contains(&v.ts))
+                .filter_map(|v| closest(&times, v.ts))
+                .min();
+            if let Some(pair) = pair {
+                best.push((pair, id));
+                if best.len() > limit {
+                    best.pop();
+                    truncated = true;
+                }
+            }
+        }
+        let items = best
+            .into_sorted_vec()
+            .into_iter()
+            .map(|((seconds, _, index), id)| Nearby {
+                anchor: anchors[index].clone(),
+                doc_id: id.clone(),
+                seconds,
+            })
+            .collect();
+        (items, truncated)
     }
 
     /// Raw frecency score: sum of bucket weights over all stored
@@ -171,6 +270,68 @@ impl FrecencyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearby_uses_both_sides_of_each_visit_and_respects_history_limits() {
+        let now = 1_800_000_000;
+        let start = now - 7 * SECONDS_PER_DAY;
+        let mut store = FrecencyStore::default();
+        for (id, ts) in [
+            ("one", start),
+            ("one", now - 1200),
+            ("two", now),
+            ("too old", start - 1),
+            ("future", now + 1),
+            ("far", start + 901),
+            ("hidden", now),
+            ("near", start + 900),
+            ("near", now - 14),
+            ("tie", now - 14),
+            ("edge", now - 2100),
+            ("last", start + 900),
+        ] {
+            store.record_click(id, ts);
+        }
+        let anchors = ["one".into(), "two".into()];
+        let exclude = |id: &str| anchors.iter().any(|a: &String| a == id) || id == "hidden";
+        let (items, partial) = store.nearby(&anchors, exclude, now, 3);
+        assert!(partial);
+        assert_eq!(
+            items
+                .iter()
+                .map(|x| (x.doc_id.as_str(), x.anchor.as_str(), x.seconds))
+                .collect::<Vec<_>>(),
+            [
+                ("near", "two", 14),
+                ("tie", "two", 14),
+                ("edge", "one", 900)
+            ]
+        );
+        store.forget(Some(now - 3000..=now));
+        let (items, partial) = store.nearby(&anchors, exclude, now, 3);
+        assert!(!partial);
+        assert_eq!(
+            items.iter().map(|x| x.doc_id.as_str()).collect::<Vec<_>>(),
+            ["last", "near"]
+        );
+        store.remove_doc("one");
+        assert_eq!(store.nearby(&anchors, exclude, now, 3), (vec![], false));
+    }
+
+    #[test]
+    fn forget_removes_only_matching_visits_and_prunes_empty_records() {
+        let mut store = FrecencyStore::default();
+        for ts in [9, 10, 20, 21] {
+            store.record_click("mixed", ts);
+        }
+        store.record_click("single", 12);
+        assert_eq!(store.forget(Some(10..=20)), 3);
+        assert_eq!(store.forget(Some(10..=20)), 0);
+        assert_eq!(store.top_docs(21, 10), ["mixed"]);
+        assert!(!store.remove_doc("single"));
+        assert_eq!(store.forget(None), 2);
+        assert!(store.records.is_empty());
+    }
 
     #[test]
     fn top_docs_ranks_by_raw_frecency_and_caps() {

@@ -4,6 +4,7 @@ pub mod app;
 pub mod config_mutation;
 pub mod event;
 pub mod log_entry;
+mod sources;
 pub mod tui;
 pub mod ui;
 

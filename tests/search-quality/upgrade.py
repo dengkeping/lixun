@@ -26,10 +26,12 @@ def wait_for(probe):
 
 def exercise(root, binaries, legacy):
     docs, runtime, config = root / "docs", root / "run", root / "config/lixun"
+    desktop = root / "data/applications/upgradefixture.desktop"
     for directory in (
         docs,
         runtime,
         config,
+        desktop.parent,
         root / "home",
         root / "empty",
         root / "bin",
@@ -47,10 +49,19 @@ def exercise(root, binaries, legacy):
         DBUS_SESSION_BUS_ADDRESS="unix:path=/dev/null",
         PATH=f"{root}/bin:{os.environ['PATH']}",
         FIXTURE_PROFILE=str(root),
+        RUST_LOG="lixun=info",
     )
     (config / "config.toml").write_text(
-        f'[core]\nroots=[{json.dumps(str(docs))}]\nexclude=["scope-denied"]\n[semantic]\nenabled=false\n[ocr]\nenabled=false\n'
+        f'[core]\nroots=[{json.dumps(str(docs))}]\nexclude=["scope-denied"]\n'
+        "extractor_timeout_secs=120\n[semantic]\nenabled=false\n[ocr]\nenabled=false\n"
     )
+
+    def install_app(version):
+        desktop.write_text(
+            f"[Desktop Entry]\nType=Application\nName=Upgradefixture {version}\nExec=true\n"
+        )
+
+    install_app("Original")
     (docs / "existing.txt").write_text("amber ledger")
     index = root / "state/lixun/index"
     with (root / "daemon.log").open("w") as log:
@@ -69,18 +80,17 @@ def exercise(root, binaries, legacy):
                 os.killpg(daemon.pid, sig)
                 daemon.wait(15)
 
-        def titles(query):
-            pages = list(
-                request(
-                    runtime,
-                    {"Search": {"q": query, "limit": 10, "explain": False, "epoch": 1}},
-                )
-            )
+        def titles(query, category=None):
+            search = dict(q=query, limit=10, explain=False, epoch=1)
+            if category:
+                search["category"] = category
+            pages = list(request(runtime, {"Search": search}))
             return [h["title"] for h in pages[-1][0]["SearchChunk"]["hits"]]
 
         daemon = start(legacy or binaries)
         try:
             wait_for(lambda: "existing.txt" in titles("amber"))
+            wait_for(lambda: titles("Upgradefixture") == ["Upgradefixture Original"])
             if legacy is None:
                 wait_for(lambda: (index / "CURRENT").is_file())
             stop(daemon, signal.SIGTERM)
@@ -105,12 +115,43 @@ def exercise(root, binaries, legacy):
             )
             fake.chmod(0o700)
             (root / "pause").touch()
+            log_offset = (root / "daemon.log").stat().st_size
             daemon = start(binaries)
             wait_for(lambda: (root / "processing").exists())
+            wait_for(
+                lambda: b"plugin fs watcher: watching"
+                in (root / "daemon.log").read_bytes()[log_offset:]
+            )
             assert titles("amber") == ["existing.txt"]
             assert titles("saffron") == []
             assert (pointer.read_text() if pointer.exists() else None) == old_name
             pending_name = (index / "PENDING").read_text()
+
+            # The previous generation contains the original app. Its stale
+            # title must not survive an edit or return after a deletion.
+            app_id = f"app:{desktop.name}"
+            assert next(request(runtime, {"RecordClick": {"doc_id": app_id}}))[0] == "Ok"
+
+            def expect_apps(expected):
+                wait_for(lambda: titles("Upgradefixture") == expected)
+                assert titles("Upgradefixture", "App") == expected
+                recent = next(request(runtime, {"Recents": {"limit": 10}}))[0]
+                assert [h["title"] for h in recent["Recents"]["hits"]] == expected
+                assert titles("amber") == ["existing.txt"]
+                assert titles("saffron") == []
+                assert (pointer.read_text() if pointer.exists() else None) == old_name
+                assert (index / "PENDING").read_text() == pending_name
+
+            install_app("Updated")
+            expect_apps(["Upgradefixture Updated"])
+            desktop.unlink()
+            expect_apps([])
+            install_app("Recreated")
+            expect_apps(["Upgradefixture Recreated"])
+            for hidden in (True, False):
+                change = {"SetDocHidden": {"doc_id": app_id, "hidden": hidden}}
+                assert next(request(runtime, change))[0] == "Ok"
+                expect_apps([] if hidden else ["Upgradefixture Recreated"])
             stop(daemon, signal.SIGKILL)
             assert (old / "meta.json").is_file()
             assert (pointer.read_text() if pointer.exists() else None) == old_name
@@ -119,6 +160,7 @@ def exercise(root, binaries, legacy):
             wait_for(lambda: pointer.exists() and pointer.read_text() == pending_name)
             assert titles("saffron") == ["second.pdf"]
             assert titles("amber") == ["existing.txt"]
+            assert titles("Upgradefixture") == ["Upgradefixture Recreated"]
             assert "scope-denied.txt" not in titles("scope-denied")
             assert (old / "meta.json").is_file()
             preview = subprocess.check_output(
@@ -132,6 +174,7 @@ def exercise(root, binaries, legacy):
             ]:
                 assert f"{prefix}\t{docs / name}" in preview, preview
         finally:
+            (root / "pause").unlink(missing_ok=True)
             stop(daemon, signal.SIGTERM)
 
 
@@ -145,5 +188,6 @@ if __name__ == "__main__":
             Path(tmp), args.bin.resolve(), args.legacy_bin and args.legacy_bin.resolve()
         )
     print(
-        "Verified offline-source protection, interruption, old-reader availability, resumption, publication and scope preview."
+        "Verified offline-source protection, live applications during rebuild, "
+        "interruption, old-reader availability, resumption, publication and scope preview."
     )

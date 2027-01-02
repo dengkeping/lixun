@@ -10,6 +10,7 @@ use std::time::Duration;
 
 fn test_document(id: &str, path: &Path, token: &str) -> Document {
     Document {
+        relations: Default::default(),
         id: DocId(id.to_string()),
         category: Category::File,
         title: token.to_string(),

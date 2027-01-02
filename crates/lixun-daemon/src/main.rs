@@ -19,20 +19,26 @@ use lixun_ipc::{
 use lixun_sources::QueryContext;
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
 mod battery;
-mod blocklist;
+mod comparison;
 mod frecency;
+mod history;
 mod query_latch;
 mod query_log;
 mod sched;
+mod source_sync;
 mod top_hit;
-use blocklist::Blocklist;
+mod work_sessions;
+mod work_store;
 use frecency::FrecencyStore;
+use lixun_daemon::blocklist::Blocklist;
 use lixun_daemon::symlink_alias::SymlinkAliases;
+use lixun_extract::ocr_queue::OCR_MAX_ATTEMPTS;
 use query_latch::QueryLatchStore;
 use query_log::QueryLog;
 
@@ -63,6 +69,7 @@ type SearchSurface = HybridSearchHandle;
 struct IndexStats {
     last_reindex: Option<chrono::DateTime<Utc>>,
     reindex_in_progress: bool,
+    publication_failed: bool,
     reindex_started: Option<chrono::DateTime<Utc>>,
 }
 
@@ -648,7 +655,11 @@ async fn async_main(
             .as_ref()
             .is_some_and(|p| p.previous().join("meta.json").exists());
 
-    let stats = Arc::new(RwLock::new(IndexStats::default()));
+    let stats = Arc::new(RwLock::new(IndexStats {
+        reindex_in_progress: true,
+        reindex_started: Some(Utc::now()),
+        ..IndexStats::default()
+    }));
     let ocr_worker_stats = Arc::new(lixun_indexer::ocr_tick::OcrWorkerStats::default());
     let state_dir = config.state_dir.clone();
     let watcher_roots = config.roots.clone();
@@ -685,6 +696,10 @@ async fn async_main(
     // the builtin apps + fs sources. FsSource picks up the checker
     // via `SourcesGlue::build_fs_source` / `with_body_checker`.
     register_builtin_nonplugin_sources(&mut registry, &sources, &sources_state_dir, &profile)?;
+
+    if let Err(error) = source_sync::restore_times(&registry, &state_dir) {
+        tracing::warn!(%error, "Could not restore source sync times");
+    }
 
     // Validate claimed_prefix uniqueness across all registered plugins.
     // Two plugins claiming the same prefix would make exclusive-claim
@@ -780,9 +795,9 @@ async fn async_main(
     let indexer_registry = Arc::clone(&registry);
     let next_surface = Arc::new(ipc_search);
     let initial_surface = previous.map(|index| {
-        Arc::new(HybridSearchHandle::new_lexical_only(SearchHandle::new(
-            Arc::new(index),
-        )))
+        Arc::new(HybridSearchHandle::new_lexical_only(
+            SearchHandle::previous_generation(index, registry.clone()),
+        ))
     });
     let ipc_search = Arc::new(ArcSwap::from(
         initial_surface.unwrap_or_else(|| next_surface.clone()),
@@ -804,6 +819,17 @@ async fn async_main(
             publication.store(next_surface);
         }
         Ok::<(), anyhow::Error>(())
+    };
+    // The initial scan owns the same manifest and may be publishing a
+    // replacement generation. Do not let a user job race that handoff.
+    let startup_stats = stats.clone();
+    let indexing = async move {
+        let result = indexing.await;
+        let mut stats = startup_stats.write().await;
+        stats.publication_failed = rebuilt_from_scratch && result.is_err();
+        stats.reindex_in_progress = false;
+        stats.reindex_started = None;
+        result
     };
     if incompatible_generation {
         indexing.await?;
@@ -896,11 +922,15 @@ async fn async_main(
     });
 
     let client_services = Arc::new(ClientServices {
+        work_lock: Arc::default(),
         search: ipc_search.clone(),
         mutation_tx: mutation_tx.clone(),
         frecency: frecency.clone(),
         query_latch: query_latch.clone(),
         query_log: query_log.clone(),
+        history_revision: Arc::new(AtomicU64::new(
+            getrandom::u64().map_err(|e| anyhow::anyhow!("initializing history revision: {e}"))?,
+        )),
         blocklist: blocklist.clone(),
         stats: stats.clone(),
         gui_control: gui_control.clone(),
@@ -976,6 +1006,11 @@ async fn async_main(
                     }
                 }
 
+                if !stats.read().await.publication_failed
+                    && let Err(e) = source_sync::save_times(&registry, &state_dir)
+                {
+                    tracing::warn!("Could not save source sync times: {e}");
+                }
                 if let Err(e) = symlink_aliases.save(&state_dir) {
                     tracing::error!("Failed to save symlink alias store: {}", e);
                 }
@@ -1083,12 +1118,6 @@ fn collect_writer_stats() -> lixun_ipc::WriterStats {
         generation,
     }
 }
-
-/// Hardcoded retry ceiling for the OCR queue. Shared between the
-/// worker's drain loop (`peek_next(max_attempts)`) and the Status
-/// handler's stats breakdown (`stats(max_attempts)`) so pending/failed
-/// counts agree with what the worker would actually process.
-const OCR_MAX_ATTEMPTS: u32 = 3;
 
 /// Build the IPC `OcrStats` snapshot for Status responses. Returns
 /// `None` when OCR is disabled (no queue allocated) so clients can
@@ -1549,11 +1578,13 @@ async fn read_request(
 }
 
 struct ClientServices {
+    work_lock: Arc<tokio::sync::Mutex<()>>,
     search: Arc<ArcSwap<SearchSurface>>,
     mutation_tx: IndexMutationTx,
     frecency: Arc<RwLock<FrecencyStore>>,
     query_latch: Arc<RwLock<QueryLatchStore>>,
     query_log: Arc<RwLock<QueryLog>>,
+    history_revision: Arc<AtomicU64>,
     blocklist: Arc<RwLock<Blocklist>>,
     stats: Arc<RwLock<IndexStats>>,
     gui_control: Arc<GuiControl>,
@@ -1568,6 +1599,40 @@ struct ClientServices {
 }
 
 impl ClientServices {
+    async fn document_visibility(&self) -> impl Fn(&str, &str) -> bool + Send + 'static + use<> {
+        let hidden = self.blocklist.read().await.snapshot();
+        let registry = Arc::clone(&self.registry);
+        move |id, instance| {
+            !hidden.contains(id)
+                && !registry.private_doc(id)
+                && registry
+                    .instances
+                    .iter()
+                    .any(|entry| entry.instance_id == instance)
+        }
+    }
+
+    async fn related(
+        &self,
+        fusion: &SearchSurface,
+        doc_id: String,
+        other_id: Option<String>,
+    ) -> Response {
+        use lixun_index::RelatedResult;
+        let result = fusion
+            .related(doc_id, other_id, self.document_visibility().await)
+            .await;
+        match result {
+            Ok(RelatedResult::Items { items, truncated }) => Response::Related { items, truncated },
+            Ok(RelatedResult::Comparison { left, right }) => {
+                tokio::task::spawn_blocking(move || comparison::compare(&left, &right))
+                    .await
+                    .unwrap_or_else(|_| Response::Error("Text comparison failed".into()))
+            }
+            Err(err) => Response::Error(err.to_string()),
+        }
+    }
+
     async fn dispatch(
         &self,
         req: Request,
@@ -1651,24 +1716,29 @@ impl ClientServices {
             }
             Request::Reindex { paths } => self.start_reindex(&fusion, paths).await,
             Request::Status => self.status_response(&fusion).await,
+            Request::SourceStatuses => Response::SourceStatuses {
+                sources: self.registry.statuses(),
+            },
+            Request::SyncSource { instance_id } => self.sync_source(&instance_id).await,
+            Request::WorkSessions { command } => self.work_sessions(&fusion, command).await,
+            Request::Related { doc_id } => self.related(&fusion, doc_id, None).await,
+            Request::CompareRelated { doc_id, other_id } => {
+                self.related(&fusion, doc_id, Some(other_id)).await
+            }
             Request::CleanPrivateHistory { apply } => self.clean_private_history(apply).await,
+            Request::PreviewHistory { period } => self.edit_history(period, None).await,
+            Request::ForgetHistory { preview } => {
+                self.edit_history(preview.period, Some(preview)).await
+            }
             Request::RecordSelection { doc_id, query } => {
-                let excluded =
-                    self.registry.private_doc(&doc_id) || self.registry.private_query(&query);
-                if !excluded {
-                    let now = Utc::now().timestamp();
-                    self.frecency.write().await.record_click(&doc_id, now);
-                    if !query.trim().is_empty() {
-                        self.query_latch.write().await.record(&query, &doc_id, now);
-                        self.query_log.write().await.record_query(&query);
-                    }
-                }
+                self.record_selection(&doc_id, &query, true).await;
                 Response::Ok
             }
             Request::RecordClick { doc_id } => {
                 if !self.registry.private_doc(&doc_id) {
                     let mut frec = self.frecency.write().await;
                     frec.record_click(&doc_id, chrono::Utc::now().timestamp());
+                    self.history_changed();
                 }
                 Response::Ok
             }
@@ -1677,18 +1747,12 @@ impl ClientServices {
                 if !excluded {
                     let mut log = self.query_log.write().await;
                     log.record_query(&q);
+                    self.history_changed();
                 }
                 Response::Ok
             }
             Request::RecordQueryClick { doc_id, query } => {
-                let now = chrono::Utc::now().timestamp();
-                let excluded =
-                    self.registry.private_doc(&doc_id) || self.registry.private_query(&query);
-                if !excluded {
-                    self.query_latch.write().await.record(&query, &doc_id, now);
-                    let mut log = self.query_log.write().await;
-                    log.record_query(&query);
-                }
+                self.record_selection(&doc_id, &query, false).await;
                 Response::Ok
             }
             Request::SearchHistory { limit } => {
@@ -1843,6 +1907,17 @@ impl ClientServices {
     ) -> Response {
         let already_running = {
             let mut s = self.stats.write().await;
+            if s.publication_failed {
+                return Response::Error(source_sync::PUBLICATION_ERROR.into());
+            }
+            if self
+                .registry
+                .instances
+                .iter()
+                .any(|inst| inst.activity.manual_pending())
+            {
+                return Response::Error("A source sync is pending. Retry when it finishes.".into());
+            }
             if s.reindex_in_progress {
                 true
             } else {
@@ -1859,7 +1934,7 @@ impl ClientServices {
                 .unwrap_or_else(|| "unknown".into());
             Response::Error(format!("Reindex already in progress (started {})", started))
         } else {
-            let search_for_task = Arc::clone(fusion);
+            let search_for_task = self.search.load_full();
             let stats_for_task = Arc::clone(&self.stats);
             let mutation_tx_for_task = self.mutation_tx.clone();
             let sources_for_task = Arc::clone(&self.sources);
@@ -1921,6 +1996,9 @@ impl ClientServices {
         let mut frec = self.frecency.write().await;
         let mut latch = self.query_latch.write().await;
         let mut log = self.query_log.write().await;
+        if apply {
+            self.history_changed();
+        }
         let result = (|| -> Result<Response> {
             let mut next = frec.clone();
             let clicks = next.remove_excluded(exclude_doc);
@@ -1991,6 +2069,7 @@ impl ClientServices {
     async fn reset_doc_ranking(&self, doc_id: String) -> Response {
         let mut frec = self.frecency.write().await;
         let mut latch = self.query_latch.write().await;
+        self.history_changed();
         let result = (|| -> Result<()> {
             let mut next_frec = frec.clone();
             if next_frec.remove_doc(&doc_id) {

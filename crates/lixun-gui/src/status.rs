@@ -59,7 +59,7 @@ impl StatusBar {
         &self.revealer
     }
 
-    fn clear(&self) {
+    pub(crate) fn clear(&self) {
         self.epoch.set(self.epoch.get() + 1);
         while let Some(child) = self.content.first_child() {
             self.content.remove(&child);

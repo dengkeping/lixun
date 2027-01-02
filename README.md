@@ -204,14 +204,114 @@ lixun-cli impact get    # show current system-impact level
 lixun-cli impact set medium --persist  # change level (hot+cold knobs)
 lixun-cli impact explain                # show the current resource profile
 lixun-cli dashboard                     # inspect the daemon interactively
-lixun-cli check-exclude ~/Documents     # explain the indexing policy for a path
+lixun-cli sources                       # show synchronization for each index source
+lixun-cli related ~/Documents/report.pdf  # list copies, source links and possible versions
+lixun-cli sessions                       # list named work sessions
+lixun-cli check-exclude ~/Documents/report.pdf  # explain missing results
+lixun-cli forget --period hour          # preview history counts without deleting
 ```
+
+### Shell completions
+
+Type `lixun-cli impact set ` and press Tab to see the available levels.
+The CLI completes commands, options, values and paths even when `lixund` is
+offline. With the daemon running, it also suggests plugin commands, source
+IDs for `sources sync` and saved names for `sessions open` and other session
+commands. Pressing Tab never runs the unfinished command.
+
+The Arch, Debian and Ubuntu packaging scripts install completion hooks for
+Fish, Bash and Zsh. For a local build on your `PATH`, enable Fish completions
+once with
+
+```fish
+mkdir -p "$__fish_config_dir/completions"
+lixun-cli completions fish > "$__fish_config_dir/completions/lixun-cli.fish"
+```
+
+To enable completions in the current shell, run the matching command below.
+You can also put it in your shell's startup file.
+
+| Shell | Command |
+| --- | --- |
+| Fish | `lixun-cli completions fish \| source` |
+| Bash | `source <(lixun-cli completions bash)` |
+| Zsh (after `compinit`) | `source <(lixun-cli completions zsh)` |
+| Elvish | `eval (lixun-cli completions elvish \| slurp)` |
+| PowerShell | `lixun-cli completions powershell \| Out-String \| Invoke-Expression` |
+
+### Work sessions
+
+A work session keeps a hand-picked group of documents together between restarts. Select a file, message or attachment and press **Ctrl+Shift+W**, or open **Work sessions…** from the launcher menu. Enter a name and choose **Create and add**. For the next result, select the session with **↑** or **↓** and press **A**.
+
+Open the same panel with an empty search to revisit a session. Press **Enter** to see its contents, then **Ctrl+Enter** to open all available, unchanged items. Press **Enter** on a single item to open its current version. **Delete** removes a reference, **F2** renames the session and **Delete session…** asks for confirmation. Original documents stay in place.
+
+While viewing a session, press **S** for **Suggestions**. Each row names a saved item and explains the connection. Use **↑** or **↓** to select a suggestion, **A** or **Enter** to add it, or **Esc** to go back. Reviewing and adding suggestions never opens documents.
+
+Lixun shows up to 12 suggestions at a time. Source links and exact copies in the index come first. Other suggestions use pairs of recorded clicks within 15 minutes of each other in the last 7 days. Only available, unchanged session items are used as starting points. A similar filename alone is insufficient. Clearing click history removes the corresponding time-based suggestions. Indexed links and items you already saved remain available.
+
+```sh
+lixun-cli sessions add "Field survey" Harbour.pdf
+lixun-cli sessions suggest "Field survey"
+lixun-cli search "access update" --ids
+lixun-cli sessions add "Field survey" --id DOC_ID
+lixun-cli sessions show "Field survey"
+lixun-cli sessions open "Field survey"
+lixun-cli sessions remove "Field survey" KEY
+lixun-cli sessions rename "Field survey" "Survey notes"
+lixun-cli sessions delete "Survey notes"  # preview deletion, add --apply to confirm
+```
+
+Use the key from `sessions show` to remove an item. Lixun checks the indexed target and file metadata each time. Re-add a changed item to accept its current version, or pass `--include-changed` to open it once. Hidden items, missing files and records from disabled sources appear as unavailable. Only document-opening actions are eligible. Application launches and custom commands are excluded.
+
+Sessions are unavailable in the launcher's private mode. The daemon stores up to 32 sessions of 32 items each in `work-sessions.json` in its state directory. Names, document IDs (which can include paths), source IDs and version information stay on this machine. Clearing search history keeps these explicit selections.
+
+### Related items and text comparison
+
+Select a search result and press **Ctrl+Shift+R**, or choose **Related items…** from the launcher menu. Use **↑** and **↓** to select a row and **Enter** to open it. Press **C** to compare two possible versions when both have indexed text. **Esc** returns to the list, then closes it.
+
+- **Exact copy** means the original bytes had the same BLAKE3 digest at indexing time. Renaming a file preserves this match. Lixun fingerprints nonempty regular files and decoded attachments within the configured size limit.
+- **Contains an exact copy** identifies a parent of a matching item. For example, an indexed attachment links to a message by its Message-ID. More than one message can contain the same file. This link alone cannot establish where a download came from.
+- **Possible version** uses a similar filename with the same extension. Explicit suffixes such as `-v2`, `_rev3` and ` (1)` are ignored. The name alone cannot confirm a revision or its order.
+
+The comparison shows changes in locally indexed text, which may be incomplete or include OCR errors. A minus marks text from the selected result and a plus marks text from the other version. The panel shows up to 24 related items and marks partial lists and comparisons. Opening the panel and comparing text do not re-read the files.
+
+```sh
+lixun-cli related report.txt
+lixun-cli related report.txt --compare report-v2.txt
+lixun-cli related --id DOC_ID
+lixun-cli related report.txt --compare-id OTHER_DOC_ID
+```
+
+Use the IDs printed by `related` for items without a local path.
+
+### Refreshing one source
+
+In `lixun-cli dashboard`, press **F2** to open **Sources**. Select an instance with **↑** or **↓**. The details show the last successful sync and the most recent error with UTC timestamps. Use **PgUp** and **PgDn** for long messages. Press **Enter**, then **y** to refresh only the selected instance. **Esc** cancels the prompt.
+
+From a terminal, run `lixun-cli sources`, copy the exact instance ID and run `lixun-cli sources sync INSTANCE`. For example, `lixun-cli sources sync builtin:apps` refreshes application entries. The command acknowledges a background request. Run `lixun-cli sources` again to check the **Manual** result. A second request for the same instance is rejected while the first is queued or running.
+
+The list covers sources that maintain a refreshable index. **Queued** counts waiting synchronization jobs for that instance, including batches from plugin watchers. Individual file notifications, document counts and OCR work are outside this counter. File sync scans the configured roots and retains entries from offline volumes. A partial scan reports a failure so you can retry after reconnecting. The last success time survives a clean daemon restart. Errors and manual job states are local to the current daemon session.
+
+### Why is a file missing from search?
+
+Run `lixun-cli check-exclude PATH` with a file or directory. The first line shows the matching exclusion rule or `NOT EXCLUDED`. For files in scope, check whether the result was hidden, whether the published index contains text or only a name and path, and whether reading or extraction failed. A missing entry and an unavailable index are reported separately.
+
+For images and PDFs, the command also reports any queued OCR job, retries and the last error. It works with the daemon stopped and never starts extraction or schedules OCR. The current configuration can differ from the settings used during the last scan. A stale index warning compares size and modification time at one-second precision. OCR jobs also use subsecond timestamps when available.
+
+### Forgetting history
+
+Click the launcher logo and choose **Forget history…**. Choose the last hour, 24 hours, 7 days or all time. Review the counts and select **Forget history** to confirm. If another selection changes the history before you confirm, reopen the dialog for a fresh preview.
+
+In a terminal, run `lixun-cli forget --period hour` to see the counts. Other periods are `day`, `week` and `all`. Adding `--apply` gets a fresh preview and immediately removes the matching records. The separate `clean-private-history` command uses source exclusion rules instead of a time period.
+
+Lixun counts individual clicks and uses the last recorded use for each search query and each query–result link. A matching link loses its entire ranking boost. Only **All time** includes older queries with no recorded date. Saved searches, quote collections, hidden results and indexed documents are kept.
 
 ### Working with search results
 
 - When the filename contains the whole query, the row shows its parent folder, even if the same words appear in a spreadsheet formula or document body. A content match can show the surrounding passage.
 - File type labels use readable names, including for Office files already in the index.
 - Press **Space** on a matching PDF to open its preview on the first occurrence with the quote highlighted. Enter opens the usual file handler.
+- Press **Ctrl+Shift+P** or click the launcher logo and choose **Private session** to start with an empty search. While the indicator is visible, Lixun skips search history, click counts and query-to-result associations. Recents, history and saved searches are unavailable. Dismissing the launcher, launching a result or choosing **End private session** clears the private search. Existing history stays intact. Clipboard activity, explicitly saved quotes and external applications are outside this setting.
 - Open the launcher menu and choose **Saved searches…** to save the current query and category. Opening a saved name shows how many results on the returned page you have never seen in that search. Choose **New only** to view those additions. Existing saved searches start tracking on their next visit.
 - In a PDF or email preview, select a passage and choose **Save quote…**. In PDFs you can also save the current page. Use the same collection name across previews. Open **Quote collections…** in the launcher menu to revisit a source or copy the collection as Markdown. PDF links carry the page number. Collections flag changed or missing local files. Messages opened by URI link back to the mail client.
 - Run `lixun-cli preview-root /path/to/folder` before adding an indexing root. The command checks installed extractors, size limits, OCR eligibility and exclusion rules. Excluded directories appear once with the matching rule. OCR candidates depend on successful recognition when indexed.
@@ -745,6 +845,8 @@ stays a personal tool or grows an ecosystem.
 ---
 
 ## Upgrade notes
+
+Related items use index format 13. During an automatic upgrade from format 12, lexical search continues on the previous index if its source fields still match. Related items become available when the replacement is published. If Thunderbird attachment indexing is enabled, run `lixun-cli sources sync builtin:tb_attachments` after the rebuild to populate the new index. Attachment scans require an explicit refresh. Check completion with `lixun-cli sources`.
 
 A change to `INDEX_VERSION` or the plugin schema fingerprint starts a replacement Tantivy generation under the index directory. The previous directory stays in place. If its field layout is readable by this build, it continues to answer lexical searches while the sources are indexed. An incompatible layout delays search startup until the replacement is ready.
 

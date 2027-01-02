@@ -1,9 +1,10 @@
 //! Thunderbird attachments source — parse mbox files for attachments.
 
-use crate::mbox;
-use anyhow::Result;
+use crate::{mbox, message_identity};
+use anyhow::{Context, Result, ensure};
 use lixun_core::{
-    Action, Category, DocId, Document, RowMenuDef, RowMenuItem, RowMenuVerb, RowMenuVisibility,
+    Action, Category, DocId, Document, RelationKeys, RowMenuDef, RowMenuItem, RowMenuVerb,
+    RowMenuVisibility,
 };
 use lixun_sources::mime_icons;
 use mime_guess::Mime;
@@ -36,45 +37,59 @@ fn attachment_metadata(mime: &str) -> (Option<String>, Option<String>) {
 }
 
 impl ThunderbirdAttachmentsSource {
-    pub fn index_all(&self) -> Result<Vec<Document>> {
-        let mail_path = self.profile_path.join("Mail");
-        let imap_path = self.profile_path.join("ImapMail");
-        let mut docs = Vec::new();
+    fn mailbox_roots(&self) -> [PathBuf; 2] {
+        ["Mail", "ImapMail"].map(|name| self.profile_path.join(name))
+    }
 
-        for base in [&mail_path, &imap_path] {
-            if !base.exists() {
+    pub fn index_all(&self) -> Result<Vec<Document>> {
+        let mut docs = Vec::new();
+        let mut available = false;
+        for base in self.mailbox_roots() {
+            if !base.try_exists()? {
                 continue;
             }
-            for entry in walkdir::WalkDir::new(base)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                self.index_mailbox(entry.path(), &mut docs);
+            ensure!(base.is_dir(), "Invalid mailbox directory");
+            available = true;
+            for entry in walkdir::WalkDir::new(base) {
+                let entry = entry.map_err(|_| anyhow::anyhow!("Cannot walk mailbox directory"))?;
+                if entry.file_type().is_file()
+                    || (entry.file_type().is_symlink() && entry.path().is_file())
+                {
+                    self.index_mailbox(entry.path(), &mut docs)?;
+                }
             }
         }
+        ensure!(available, "Mailbox directories unavailable");
 
         tracing::info!("Thunderbird attachments: {} documents", docs.len());
         Ok(docs)
     }
 
-    fn index_mailbox(&self, path: &std::path::Path, docs: &mut Vec<Document>) {
-        if !path.is_file() {
-            return;
+    fn decode_part(&self, part: &mbox::MboxPart, mailbox: &[u8]) -> Option<Vec<u8>> {
+        if part.part_body_length > self.max_attachment_bytes {
+            return None;
         }
+        let start = usize::try_from(part.part_body_byte_offset).ok()?;
+        let end = start.checked_add(usize::try_from(part.part_body_length).ok()?)?;
+        let raw = mailbox.get(start..end)?;
+        // Compare exactly the bytes returned by OpenEmbedded. In particular,
+        // normalizing quoted-printable line endings would create false copies.
+        lixun_core::embedded::decode_transfer_encoding(raw, part.encoding.as_mime_str())
+            .ok()
+            .filter(|bytes| bytes.len() as u64 <= self.max_attachment_bytes)
+    }
+
+    fn index_mailbox(&self, path: &std::path::Path, docs: &mut Vec<Document>) -> Result<()> {
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         if name.ends_with(".msf") || name.starts_with('.') {
-            return;
+            return Ok(());
         }
 
-        let Ok(mbox_bytes) = std::fs::read(path) else {
-            return;
-        };
-        let Ok(parts) = mbox::parse_mbox_parts_from_bytes(&mbox_bytes, path) else {
-            return;
-        };
+        let mbox_bytes = std::fs::read(path).context("Cannot read mailbox")?;
+        let parts = mbox::parse_mbox_parts_from_bytes(&mbox_bytes, path)?;
 
         for part in parts {
             let id = DocId(format!(
@@ -85,38 +100,32 @@ impl ThunderbirdAttachmentsSource {
                 part.part_index
             ));
 
-            let (body, extract_fail) = if part.part_body_length > self.max_attachment_bytes {
-                (None, true)
-            } else {
-                let start = part.part_body_byte_offset as usize;
-                let end = start + part.part_body_length as usize;
-                if end > mbox_bytes.len() {
-                    (None, true)
-                } else {
-                    let raw = &mbox_bytes[start..end];
-                    match mbox::decode_bytes(raw, part.encoding) {
-                        Ok(decoded) => {
-                            let ext_hint = std::path::Path::new(&part.filename)
-                                .extension()
-                                .and_then(std::ffi::OsStr::to_str);
-                            match lixun_extract::cache::cached_extract_bytes(
-                                &decoded,
-                                ext_hint,
-                                &lixun_extract::capabilities(),
-                            ) {
-                                Ok(Some(text)) => (Some(text), false),
-                                Ok(None) => (None, false),
-                                Err(_) => (None, true),
-                            }
-                        }
-                        Err(_) => (None, true),
-                    }
+            let mut relations = RelationKeys {
+                parent: part.message_id.as_deref().and_then(message_identity),
+                family: RelationKeys::filename_family(&part.filename),
+                ..Default::default()
+            };
+            let (body, extract_fail) = if let Some(decoded) = self.decode_part(&part, &mbox_bytes) {
+                relations.digest = RelationKeys::content_digest(&decoded);
+                let ext_hint = std::path::Path::new(&part.filename)
+                    .extension()
+                    .and_then(std::ffi::OsStr::to_str);
+                match lixun_extract::cache::cached_extract_bytes(
+                    &decoded,
+                    ext_hint,
+                    &lixun_extract::capabilities(),
+                ) {
+                    Ok(text) => (text, false),
+                    Err(_) => (None, true),
                 }
+            } else {
+                (None, true)
             };
             let (icon_name, kind_label) = attachment_metadata(&part.mime);
 
             docs.push(Document {
                 id,
+                relations,
                 category: Category::Attachment,
                 title: part.filename.clone(),
                 subtitle: part
@@ -151,10 +160,19 @@ impl ThunderbirdAttachmentsSource {
                 extra: Vec::new(),
             });
         }
+        Ok(())
     }
 }
 
 impl lixun_sources::source::IndexerSource for ThunderbirdAttachmentsSource {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
+    fn automatic_sync_available(&self) -> bool {
+        self.mailbox_roots().iter().any(|base| base.is_dir())
+    }
+
     fn kind(&self) -> &'static str {
         "tb_attachments"
     }
@@ -195,36 +213,8 @@ impl lixun_sources::source::IndexerSource for ThunderbirdAttachmentsSource {
         }
     }
 
-    fn watch_paths(
-        &self,
-        _ctx: &lixun_sources::source::SourceContext,
-    ) -> Result<Vec<lixun_sources::source::WatchSpec>> {
-        let mut out = Vec::new();
-        for rel in ["Mail", "ImapMail"] {
-            let p = self.profile_path.join(rel);
-            if p.exists() {
-                out.push(lixun_sources::source::WatchSpec {
-                    path: p,
-                    recursive: true,
-                });
-            }
-        }
-        Ok(out)
-    }
-
-    fn on_fs_events(
-        &self,
-        _ctx: &lixun_sources::source::SourceContext,
-        events: &[lixun_sources::source::SourceEvent],
-        _sink: &dyn lixun_sources::source::MutationSink,
-    ) -> Result<()> {
-        tracing::info!(
-            "attachments: {} fs event(s) observed; no-op (full reindex requires explicit `lixun reindex`)",
-            events.len()
-        );
-        Ok(())
-    }
-
+    // A mailbox change requires an explicit scan. Do not register a watch
+    // that would report a refresh without reading any attachments.
     fn reindex_on_schema_wipe(&self) -> bool {
         false
     }
@@ -234,19 +224,17 @@ impl lixun_sources::source::IndexerSource for ThunderbirdAttachmentsSource {
         ctx: &lixun_sources::source::SourceContext,
         sink: &dyn lixun_sources::source::MutationSink,
     ) -> Result<()> {
+        // Read every available mailbox before replacing the old instance.
+        let mut docs = self.index_all()?;
         sink.emit(lixun_sources::source::Mutation::DeleteSourceInstance {
             instance_id: ctx.instance_id.to_string(),
         })?;
 
-        let instance_id = ctx.instance_id.to_string();
-        let docs = self.index_all()?;
         if !docs.is_empty() {
-            let mut batch: Vec<lixun_core::Document> = Vec::with_capacity(docs.len());
-            for mut doc in docs {
-                doc.source_instance = instance_id.clone();
-                batch.push(doc);
+            for doc in &mut docs {
+                doc.source_instance = ctx.instance_id.to_string();
             }
-            sink.emit(lixun_sources::source::Mutation::UpsertMany(batch))?;
+            sink.emit(lixun_sources::source::Mutation::UpsertMany(docs))?;
         }
         Ok(())
     }
@@ -255,7 +243,9 @@ impl lixun_sources::source::IndexerSource for ThunderbirdAttachmentsSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Capture;
     use base64::Engine;
+    use lixun_sources::source::{IndexerSource, Mutation, SourceContext};
     use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
 
@@ -284,6 +274,31 @@ mod tests {
     }
 
     #[test]
+    fn sync_distinguishes_unavailable_directories_from_an_empty_mailbox() {
+        let tmp = tempdir().unwrap();
+        let source = ThunderbirdAttachmentsSource::new(tmp.path().into(), 1024);
+        let ctx = SourceContext {
+            instance_id: "attachments",
+            state_dir: tmp.path(),
+        };
+        let sink = Capture::default();
+        assert!(source.supports_sync());
+        assert!(source.watch_paths(&ctx).unwrap().is_empty());
+        assert!(!source.automatic_sync_available());
+        assert!(source.sync(&ctx, &sink).is_err());
+        std::fs::create_dir(tmp.path().join("Mail")).unwrap();
+        assert!(source.automatic_sync_available());
+        let invalid = tmp.path().join("ImapMail");
+        std::fs::write(&invalid, b"invalid").unwrap();
+        assert!(source.sync(&ctx, &sink).is_err());
+        assert!(sink.0.lock().unwrap().is_empty());
+        std::fs::remove_file(invalid).unwrap();
+        source.sync(&ctx, &sink).unwrap();
+        assert!(matches!(sink.0.into_inner().unwrap().as_slice(),
+            [Mutation::DeleteSourceInstance { instance_id }] if instance_id == ctx.instance_id));
+    }
+
+    #[test]
     fn test_thunderbird_attachments_source_integration() {
         // index_all() writes extraction results into the XDG cache root, so
         // this must hold HOME_LOCK: a parallel test that has redirected
@@ -302,13 +317,110 @@ mod tests {
 
             let source =
                 ThunderbirdAttachmentsSource::new(profile.to_path_buf(), 100 * 1024 * 1024);
-            let docs = source.index_all().unwrap();
+            let ctx = SourceContext {
+                instance_id: "attachments",
+                state_dir: profile,
+            };
+            let sink = Capture::default();
+            source.sync(&ctx, &sink).unwrap();
+            let events = sink.0.into_inner().unwrap();
+            let [
+                Mutation::DeleteSourceInstance { instance_id },
+                Mutation::UpsertMany(docs),
+            ] = events.as_slice()
+            else {
+                panic!("expected attachment replacement and upserts");
+            };
+            assert_eq!(instance_id, ctx.instance_id);
+            let keys = &docs[0].relations;
+            assert_eq!(keys.parent.as_deref(), Some("mid:integration@example.com"));
+            assert_eq!(keys.family.as_deref(), Some("note.txt"));
+            let saved = profile.join("Note_v2.txt");
+            let bytes = b"UNIQUE_TEST_MARKER";
+            std::fs::write(&saved, bytes).unwrap();
+            let local = lixun_sources::fs::file_relations(&saved, bytes.len() as u64, 1024);
+            assert!(keys.digest.is_some());
+            assert_eq!(keys.digest, local.digest);
+            assert_eq!(keys.family, local.family);
+            let limited = ThunderbirdAttachmentsSource::new(profile.to_owned(), 1)
+                .index_all()
+                .unwrap();
+            assert!(limited[0].relations.digest.is_none());
+            assert_eq!(limited[0].relations.parent, keys.parent);
+            assert_eq!(limited[0].relations.family, keys.family);
+            assert!(
+                docs.iter()
+                    .all(|doc| doc.source_instance == ctx.instance_id)
+            );
 
             assert!(docs.iter().any(|doc| {
                 doc.body
                     .as_deref()
                     .is_some_and(|body| body.contains("UNIQUE_TEST_MARKER"))
             }));
+        });
+    }
+
+    #[test]
+    fn quoted_printable_digest_matches_the_opened_attachment_bytes() {
+        with_isolated_cache(|_| {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("Inbox");
+            let mailbox = concat!(
+                "From alice@example.com Wed Jan 01 00:00:00 2025\n",
+                "Message-ID: <Part.A+1@EXAMPLE.COM>\n",
+                "Content-Type: multipart/mixed; boundary=BB\n\n",
+                "--BB\nContent-Type: text/plain\n",
+                "Content-Disposition: attachment; filename=\"note.txt\"\n",
+                "Content-Transfer-Encoding: quoted-printable\n\nfirst=0D=0Asecond\n--BB--\n"
+            );
+            std::fs::write(&path, mailbox).unwrap();
+            let source = ThunderbirdAttachmentsSource::new(dir.path().to_owned(), 1024);
+            let mut docs = Vec::new();
+            source.index_mailbox(&path, &mut docs).unwrap();
+            let doc = &docs[0];
+            assert_eq!(
+                doc.relations.parent.as_deref(),
+                Some("mid:Part.A+1@example.com")
+            );
+            let Action::OpenEmbedded {
+                byte_offset,
+                length,
+                encoding,
+                ..
+            } = &doc.action
+            else {
+                panic!("expected embedded attachment");
+            };
+            let raw = &mailbox.as_bytes()[*byte_offset as usize..(*byte_offset + *length) as usize];
+            let opened = lixun_core::embedded::decode_transfer_encoding(raw, encoding).unwrap();
+            assert!(opened.starts_with(b"first\r\nsecond"));
+            assert_eq!(doc.relations.digest, RelationKeys::content_digest(&opened));
+        });
+    }
+
+    #[test]
+    fn decoded_digest_survives_extraction_failure_but_invalid_headers_do_not_link() {
+        with_isolated_cache(|_| {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("Inbox");
+            let mailbox = concat!(
+                "From alice@example.com Wed Jan 01 00:00:00 2025\n",
+                "Message-ID: <broken@example.com\n",
+                "Content-Type: multipart/mixed; boundary=BB\n\n",
+                "--BB\nContent-Type: application/octet-stream\n",
+                "Content-Disposition: attachment; filename=\"report.docx\"\n",
+                "Content-Transfer-Encoding: base64\n\naGVsbG8=\n--BB--\n"
+            );
+            std::fs::write(&path, mailbox).unwrap();
+            let source = ThunderbirdAttachmentsSource::new(dir.path().to_owned(), 1024);
+            let mut docs = Vec::new();
+            source.index_mailbox(&path, &mut docs).unwrap();
+            let doc = &docs[0];
+            assert!(doc.extract_fail);
+            assert!(doc.body.is_none());
+            assert!(doc.relations.parent.is_none());
+            assert_eq!(doc.relations.digest, RelationKeys::content_digest(b"hello"));
         });
     }
 
@@ -384,6 +496,7 @@ mod tests {
                 "expected no secondary when Message-ID header absent, got {:?}",
                 attachment.secondary_action
             );
+            assert!(attachment.relations.parent.is_none());
         });
     }
 

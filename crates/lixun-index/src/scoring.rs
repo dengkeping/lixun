@@ -340,6 +340,7 @@ mod tests {
 
     fn sample_document(id: &str, category: Category, title: &str, mtime: i64) -> Document {
         Document {
+            relations: Default::default(),
             id: DocId(id.to_string()),
             category,
             title: title.to_string(),

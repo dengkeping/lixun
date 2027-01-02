@@ -17,6 +17,7 @@ fn test_lixun_help() {
 
 fn make_doc(id: &str, title: &str, body: Option<&str>) -> Document {
     Document {
+        relations: Default::default(),
         id: DocId(format!("fs:/tmp/{id}")),
         category: Category::File,
         title: title.to_string(),
@@ -192,6 +193,7 @@ fn dir_rename_removes_subtree_from_index() {
 
         let docs = vec![
             Document {
+                relations: Default::default(),
                 id: DocId("fs:/tmp/dir".into()),
                 category: Category::File,
                 title: "dir".into(),
@@ -305,6 +307,7 @@ fn symlink_delete_removes_stored_canonical_id() {
         );
 
         let doc = Document {
+            relations: Default::default(),
             id: DocId(canonical_id.into()),
             category: Category::File,
             title: "symtwn note".into(),
@@ -413,6 +416,7 @@ fn file_event_round_trip() {
         };
 
         let doc = |title: &str, body: &str| Document {
+            relations: Default::default(),
             id: DocId(id.into()),
             category: Category::File,
             title: title.into(),

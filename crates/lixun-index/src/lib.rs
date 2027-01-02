@@ -4,11 +4,13 @@ mod generation;
 pub use generation::PendingGeneration;
 pub mod normalize;
 pub mod plugin_schema;
+mod relations;
 pub mod scoring;
 pub mod tokenizer;
 mod warmer;
+pub use relations::{ConfirmedLink, ConfirmedLinks, RelatedResult};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chrono::Utc;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -37,8 +39,52 @@ use lixun_core::{
 };
 use normalize::normalize_for_match;
 
-const INDEX_VERSION: u32 = 12;
+const INDEX_VERSION: u32 = 13;
 const INDEX_VERSION_FILE: &str = "index_version.txt";
+
+/// File metadata and extraction outcome recorded at the last visible commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexedDocumentState {
+    /// Unix seconds, the precision stored by the index.
+    pub mtime: i64,
+    pub size: u64,
+    pub extract_fail: bool,
+    pub has_body: bool,
+}
+
+/// Inspect a single id in the published generation without starting a writer
+/// or rebuilding the schema. An unavailable index returns an error. Only a
+/// successful lookup in an existing index can report an absent document.
+pub fn inspect_document(index_root: &Path, id: &str) -> Result<Option<IndexedDocumentState>> {
+    let active = generation::active(index_root)?;
+    let index = Index::open_in_dir(active).context("cannot open published index")?;
+    let schema = index.schema();
+    let reader = index
+        .reader_builder()
+        .reload_policy(ReloadPolicy::Manual)
+        .try_into()?;
+    let Some(doc) = stored_document_by_id(&reader.searcher(), schema.get_field("id")?, id)? else {
+        return Ok(None);
+    };
+    Ok(Some(IndexedDocumentState {
+        mtime: doc
+            .get_first(schema.get_field("mtime")?)
+            .and_then(|v| v.as_i64())
+            .context("missing indexed modification time")?,
+        size: doc
+            .get_first(schema.get_field("size")?)
+            .and_then(|v| v.as_u64())
+            .context("missing indexed size")?,
+        extract_fail: doc
+            .get_first(schema.get_field("extract_fail")?)
+            .and_then(|v| v.as_bool())
+            .context("missing extraction status")?,
+        has_body: doc
+            .get_first(schema.get_field("body")?)
+            .and_then(|v| v.as_str())
+            .is_some_and(|text| !text.trim().is_empty()),
+    }))
+}
 
 /// Tantivy schema fields.
 pub struct LixunSchema {
@@ -67,6 +113,8 @@ pub struct LixunSchema {
     pub recipients: tantivy::schema::Field,
     pub source_instance: tantivy::schema::Field,
     pub mime: tantivy::schema::Field,
+    // Absent only on a previous generation serving searches during a rebuild.
+    relations: Option<relations::RelationFields>,
 }
 
 impl LixunSchema {
@@ -77,6 +125,13 @@ impl LixunSchema {
 
     pub fn build_with_plugins(
         plugin_fields_by_kind: &BTreeMap<&'static str, &'static [PluginFieldSpec]>,
+    ) -> Result<(Self, CompiledPluginSchema)> {
+        Self::build_layout(plugin_fields_by_kind, true)
+    }
+
+    fn build_layout(
+        plugin_fields_by_kind: &BTreeMap<&'static str, &'static [PluginFieldSpec]>,
+        with_relations: bool,
     ) -> Result<(Self, CompiledPluginSchema)> {
         let mut builder = tantivy::schema::Schema::builder();
         let spotlight_indexing = || {
@@ -125,6 +180,7 @@ impl LixunSchema {
         let recipients = builder.add_text_field("recipients", stored_spotlight_text());
         let source_instance = builder.add_text_field("source_instance", STRING | STORED);
         let mime = builder.add_text_field("mime", STORED);
+        let relations = with_relations.then(|| relations::RelationFields::register(&mut builder));
 
         let plugins =
             plugin_schema::add_plugin_fields_to_schema(&mut builder, plugin_fields_by_kind)?;
@@ -186,6 +242,7 @@ impl LixunSchema {
                 recipients,
                 source_instance,
                 mime,
+                relations,
             },
             plugins,
         ))
@@ -300,11 +357,36 @@ impl LixunIndex {
             return Ok(None);
         }
         let old = Index::open_in_dir(dir)?;
-        let (schema, plugins) = LixunSchema::build_with_plugins(plugin_fields)?;
+        // Version 12 has the same lexical fields but plugin field numbers
+        // differ. Compile against the previous layout and verify every field
+        // before using it, regardless of the on-disk version marker.
+        let has_relations = old.schema().get_field("relation_identity").is_ok();
+        let (schema, plugins) = LixunSchema::build_layout(plugin_fields, has_relations)?;
         if old.schema() != schema.schema {
             return Ok(None);
         }
         Self::from_open_index(old, schema, plugins, ranking).map(Some)
+    }
+
+    /// Build a short-lived catalog with the same ranking and query machinery
+    /// as the published reader, without writing to either disk generation.
+    pub fn memory_catalog(
+        &self,
+        plugin_fields: &BTreeMap<&'static str, &'static [PluginFieldSpec]>,
+        docs: &[Document],
+    ) -> Result<Self> {
+        let (schema, plugins) = LixunSchema::build_with_plugins(plugin_fields)?;
+        let index = Index::create_in_ram(schema.schema.clone());
+        let catalog = Self::from_open_index(index, schema, plugins, self.ranking.clone())?;
+        if !docs.is_empty() {
+            let mut writer = catalog.writer_with_num_threads(1, 16_000_000)?;
+            for doc in docs {
+                catalog.upsert(doc, &mut writer)?;
+            }
+            catalog.commit(&mut writer)?;
+            catalog.reload()?;
+        }
+        Ok(catalog)
     }
 
     fn from_open_index(
@@ -368,9 +450,6 @@ impl LixunIndex {
     pub fn upsert(&self, doc: &Document, writer: &mut IndexWriter<TantivyDocument>) -> Result<()> {
         let s = &self.schema;
 
-        let term = tantivy::Term::from_field_text(s.id, &doc.id.0);
-        writer.delete_term(term);
-
         let action_json = serde_json::to_string(&doc.action)?;
         let secondary_action_json = doc
             .secondary_action
@@ -404,6 +483,9 @@ impl LixunIndex {
             s.mime => doc.mime.as_deref().unwrap_or(""),
         ];
 
+        if let Some(fields) = &s.relations {
+            fields.add_relations(&mut tdoc, &doc.relations);
+        }
         for extra in &doc.extra {
             let Some(cf) = self.plugins.extras.get(extra.field) else {
                 anyhow::bail!(
@@ -420,14 +502,15 @@ impl LixunIndex {
                 (PluginFieldType::U64, PluginValue::U64(v)) => tdoc.add_u64(cf.field, *v),
                 (PluginFieldType::Bool, PluginValue::Bool(v)) => tdoc.add_bool(cf.field, *v),
                 _ => anyhow::bail!(
-                    "Type mismatch for plugin field '{}': spec={:?}, value={:?}",
+                    "Type mismatch for plugin field '{}': expected {:?}",
                     extra.field,
-                    cf.spec.ty,
-                    extra.value
+                    cf.spec.ty
                 ),
             }
         }
 
+        // Keep the old document when the replacement fails validation.
+        writer.delete_term(tantivy::Term::from_field_text(s.id, &doc.id.0));
         writer.add_document(tdoc)?;
 
         Ok(())
@@ -973,17 +1056,31 @@ impl LixunIndex {
     /// query to score against — the fusion layer assigns the final
     /// score from RRF before publishing.
     pub fn hydrate_doc_by_id(&self, id: &str) -> Result<Option<(Hit, ScoreBreakdown)>> {
-        let reader = &self.reader;
-        let searcher = reader.searcher();
         let s = &self.schema;
-        let term = Term::from_field_text(s.id, id);
-        let query = TermQuery::new(term, IndexRecordOption::Basic);
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
-        let Some((_, addr)) = top_docs.first() else {
+        let Some(doc) = stored_document_by_id(&self.reader.searcher(), s.id, id)? else {
             return Ok(None);
         };
-        let doc: TantivyDocument = searcher.doc(*addr)?;
 
+        let hit = self.hit_from_stored(&doc, true);
+        let breakdown = ScoreBreakdown {
+            tantivy: 0.0,
+            category_mult: 1.0,
+            exact_title_mult: 1.0,
+            prefix_mult: 1.0,
+            acronym_mult: 1.0,
+            recency_mult: 1.0,
+            coord_mult: 1.0,
+            frecency_mult: 1.0,
+            latch_mult: 1.0,
+            stage2_clamped: 1.0,
+            final_score: 0.0,
+            lexical_fallback: false,
+        };
+        Ok(Some((hit, breakdown)))
+    }
+
+    fn hit_from_stored(&self, doc: &TantivyDocument, with_body: bool) -> Hit {
+        let s = &self.schema;
         let id_str = doc
             .get_first(s.id)
             .and_then(|v| v.as_str())
@@ -1010,8 +1107,8 @@ impl LixunIndex {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let icon_name = stored_optional_text(&doc, s.icon_name);
-        let (kind_label, mime) = stored_type_metadata(&doc, s);
+        let icon_name = stored_optional_text(doc, s.icon_name);
+        let (kind_label, mime) = stored_type_metadata(doc, s);
         let action_json = doc
             .get_first(s.action)
             .and_then(|v| v.as_str())
@@ -1033,9 +1130,13 @@ impl LixunIndex {
             .get_first(s.extract_fail)
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let sender = stored_optional_text(&doc, s.sender);
-        let recipients = stored_optional_text(&doc, s.recipients);
-        let body = stored_optional_text(&doc, s.body).map(truncate_hit_body);
+        let sender = stored_optional_text(doc, s.sender);
+        let recipients = stored_optional_text(doc, s.recipients);
+        let body = if with_body {
+            stored_optional_text(doc, s.body).map(truncate_hit_body)
+        } else {
+            None
+        };
         let source_instance = doc
             .get_first(s.source_instance)
             .and_then(|v| v.as_str())
@@ -1044,7 +1145,7 @@ impl LixunIndex {
         let mtime = doc.get_first(s.mtime).and_then(|v| v.as_i64()).unwrap_or(0);
         let size = doc.get_first(s.size).and_then(|v| v.as_u64());
 
-        let hit = Hit {
+        Hit {
             id: lixun_core::DocId(id_str),
             category,
             title,
@@ -1063,22 +1164,26 @@ impl LixunIndex {
             mime,
             timestamp: (mtime != 0).then_some(mtime),
             size: size.filter(|&v| v != 0),
-        };
-        let breakdown = ScoreBreakdown {
-            tantivy: 0.0,
-            category_mult: 1.0,
-            exact_title_mult: 1.0,
-            prefix_mult: 1.0,
-            acronym_mult: 1.0,
-            recency_mult: 1.0,
-            coord_mult: 1.0,
-            frecency_mult: 1.0,
-            latch_mult: 1.0,
-            stage2_clamped: 1.0,
-            final_score: 0.0,
-            lexical_fallback: false,
-        };
-        Ok(Some((hit, breakdown)))
+        }
+    }
+
+    /// Resolve document actions and their optional original-byte digests
+    /// together. Keep the same snapshot across the batch and omit bodies.
+    pub fn document_targets(&self, ids: &[String]) -> Result<Vec<(Hit, Option<String>)>> {
+        let searcher = self.reader.searcher();
+        let mut targets = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(doc) = stored_document_by_id(&searcher, self.schema.id, id)? {
+                let hit = self.hit_from_stored(&doc, false);
+                let digest = self
+                    .schema
+                    .relations
+                    .as_ref()
+                    .and_then(|fields| fields.relation_keys(&doc).digest);
+                targets.push((hit, digest));
+            }
+        }
+        Ok(targets)
     }
 
     /// Batch variant of [`Self::hydrate_doc_by_id`]: one call, one searcher,
@@ -1105,16 +1210,10 @@ impl LixunIndex {
     /// false` are dropped (they would be dropped on any re-upsert
     /// anyway, so this is consistent with `upsert`'s round-trip).
     pub fn get_doc_by_id(&self, id: &str) -> Result<Option<Document>> {
-        let reader = &self.reader;
-        let searcher = reader.searcher();
-        let term = Term::from_field_text(self.schema.id, id);
-        let query = TermQuery::new(term, IndexRecordOption::Basic);
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
-        let Some((_, addr)) = top_docs.first() else {
-            return Ok(None);
-        };
-        let tdoc: TantivyDocument = searcher.doc(*addr)?;
-        Ok(Some(self.doc_from_tantivy(&tdoc)))
+        Ok(
+            stored_document_by_id(&self.reader.searcher(), self.schema.id, id)?
+                .map(|doc| self.doc_from_tantivy(&doc)),
+        )
     }
 
     /// Fetch just the `body` field for the doc with the given `id`.
@@ -1126,15 +1225,9 @@ impl LixunIndex {
     /// not re-enqueue it. Cheaper than `get_doc_by_id` — only looks at
     /// one stored field instead of reconstructing the full `Document`.
     pub fn get_body_by_id(&self, id: &str) -> Result<Option<String>> {
-        let reader = &self.reader;
-        let searcher = reader.searcher();
-        let term = Term::from_field_text(self.schema.id, id);
-        let query = TermQuery::new(term, IndexRecordOption::Basic);
-        let top_docs = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
-        let Some((_, addr)) = top_docs.first() else {
+        let Some(tdoc) = stored_document_by_id(&self.reader.searcher(), self.schema.id, id)? else {
             return Ok(None);
         };
-        let tdoc: TantivyDocument = searcher.doc(*addr)?;
         let body = stored_optional_text(&tdoc, self.schema.body);
         match body {
             Some(text) if !text.trim().is_empty() => Ok(Some(text)),
@@ -1243,6 +1336,11 @@ impl LixunIndex {
         }
 
         Document {
+            relations: s
+                .relations
+                .as_ref()
+                .map(|fields| fields.relation_keys(tdoc))
+                .unwrap_or_default(),
             id: DocId(id),
             category,
             title,
@@ -1281,6 +1379,19 @@ impl LixunIndex {
         let writer = self.index.writer_with_num_threads(num_threads, heap_size)?;
         Ok(writer)
     }
+}
+
+fn stored_document_by_id(
+    searcher: &tantivy::Searcher,
+    field: tantivy::schema::Field,
+    id: &str,
+) -> Result<Option<TantivyDocument>> {
+    let query = TermQuery::new(Term::from_field_text(field, id), IndexRecordOption::Basic);
+    let top_docs = searcher.search(&query, &TopDocs::with_limit(1).order_by_score())?;
+    let Some((_, addr)) = top_docs.first() else {
+        return Ok(None);
+    };
+    Ok(Some(searcher.doc(*addr)?))
 }
 
 fn has_live_doc(segment: &tantivy::SegmentReader, mut postings: impl DocSet) -> bool {
@@ -1559,7 +1670,7 @@ fn truncate_hit_body(body: String) -> String {
 mod tests {
     use super::*;
 
-    fn create_index_with_docs(docs: &[Document]) -> (tempfile::TempDir, LixunIndex) {
+    pub(super) fn create_index_with_docs(docs: &[Document]) -> (tempfile::TempDir, LixunIndex) {
         create_index_with_docs_and_ranking(docs, RankingConfig::default())
     }
 
@@ -1591,8 +1702,9 @@ mod tests {
             .unwrap()
     }
 
-    fn sample_document(id: &str, title: &str, body: &str) -> Document {
+    pub(super) fn sample_document(id: &str, title: &str, body: &str) -> Document {
         Document {
+            relations: Default::default(),
             id: lixun_core::DocId(id.to_string()),
             category: Category::File,
             title: title.to_string(),
@@ -2332,6 +2444,29 @@ mod tests {
     }
 
     #[test]
+    fn lexical_search_works_on_a_generation_without_relation_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let fields = BTreeMap::new();
+        let (layout, plugins) = LixunSchema::build_layout(&fields, false).unwrap();
+        let old = Index::create_in_dir(dir.path(), layout.schema.clone()).unwrap();
+        {
+            let old = LixunIndex::from_open_index(old, layout, plugins, RankingConfig::default())
+                .unwrap();
+            let mut writer = old.writer(20_000_000).unwrap();
+            let doc = sample_document("doc", "original.txt", "previous content");
+            old.upsert(&doc, &mut writer).unwrap();
+            old.commit(&mut writer).unwrap();
+        }
+        let previous = LixunIndex::previous_reader(dir.path(), &fields, RankingConfig::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(search(&previous, "original")[0].id.0, "doc");
+        let doc = previous.get_doc_by_id("doc").unwrap().unwrap();
+        assert_eq!(doc.relations, Default::default());
+        assert!(previous.related("doc", None, |_, _| true).is_err());
+    }
+
+    #[test]
     fn test_index_version_triggers_rebuild() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().to_str().unwrap();
@@ -2396,6 +2531,63 @@ mod tests {
             INDEX_VERSION.to_string(),
             "rebuild must restore current INDEX_VERSION on disk"
         );
+    }
+
+    #[test]
+    fn inspect_document_reports_committed_metadata_and_extraction() {
+        let mut file = sample_document("fs:/sample", "sample", "text");
+        file.mtime = 123;
+        file.size = 456;
+        let mut failed = sample_document("fs:/failed", "failed", "");
+        failed.body = None;
+        failed.extract_fail = true;
+        let blank = sample_document("fs:/blank", "blank", "  \t\n");
+        let (tmp, _index) = create_index_with_docs(&[file, failed, blank]);
+        let read = |id| inspect_document(tmp.path(), id).unwrap();
+        assert_eq!(
+            read("fs:/sample"),
+            Some(IndexedDocumentState {
+                mtime: 123,
+                size: 456,
+                extract_fail: false,
+                has_body: true,
+            })
+        );
+        let failed = read("fs:/failed").unwrap();
+        assert!(failed.extract_fail);
+        assert!(!failed.has_body);
+        let blank = read("fs:/blank").unwrap();
+        assert!(!blank.extract_fail);
+        assert!(!blank.has_body);
+        assert_eq!(read("fs:/missing"), None);
+    }
+
+    #[test]
+    fn inspect_document_leaves_missing_index_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("index");
+        assert!(inspect_document(&root, "fs:/sample").is_err());
+        assert!(!root.exists());
+        assert!(inspect_document(tmp.path(), "fs:/sample").is_err());
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn inspect_document_uses_published_generation_during_rebuild() {
+        let id = "fs:/sample";
+        let (tmp, _index) = create_index_with_docs(&[sample_document(id, "sample", "text")]);
+        let active = generation::active(tmp.path()).unwrap();
+        std::fs::write(active.join(INDEX_VERSION_FILE), "0").unwrap();
+        let (_replacement, pending) =
+            LixunIndex::prepare_generation(tmp.path(), &BTreeMap::new(), RankingConfig::default())
+                .unwrap();
+        assert!(pending.is_some());
+        let state = inspect_document(tmp.path(), id).unwrap().unwrap();
+        assert!(state.has_body);
+        // A directory with no CURRENT pointer is also a valid legacy index.
+        assert_eq!(inspect_document(&active, id).unwrap(), Some(state));
+        assert_eq!(generation::active(tmp.path()).unwrap(), active);
+        assert!(tmp.path().join("PENDING").is_file());
     }
 
     #[test]

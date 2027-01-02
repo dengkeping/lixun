@@ -1,7 +1,11 @@
 //! Gloda source — Thunderbird global-messages-db.sqlite.
 
-use anyhow::Result;
-use lixun_core::{Action, Category, DocId, Document, RowMenuDef, RowMenuItem, RowMenuVerb};
+use crate::{message_identity, strip_angle_brackets};
+use anyhow::{Context, Result, ensure};
+use lixun_core::{
+    Action, Category, DocId, Document, RelationKeys, RowMenuDef, RowMenuItem, RowMenuVerb,
+};
+use lixun_sources::source::{Mutation, MutationSink, SourceContext};
 use rusqlite::{Connection, OpenFlags};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -96,8 +100,12 @@ impl GlodaSource {
         }
     }
 
+    fn database_path(&self) -> PathBuf {
+        self.profile_path.join("global-messages-db.sqlite")
+    }
+
     fn open_db(&self) -> rusqlite::Result<Connection> {
-        let db_path = self.profile_path.join("global-messages-db.sqlite");
+        let db_path = self.database_path();
         with_busy_retry(|| {
             Connection::open_with_flags(
                 &db_path,
@@ -273,6 +281,7 @@ pub fn query_messages(
         let header_id = header_message_id
             .filter(|s| !s.is_empty())
             .map(strip_angle_brackets);
+        let identity = header_id.as_deref().and_then(message_identity);
         let message_id = header_id
             .or_else(|| message_key.map(|k| k.to_string()))
             .unwrap_or_default();
@@ -282,6 +291,10 @@ pub fn query_messages(
 
         docs.push(Document {
             id: DocId(format!("mail:{}", id)),
+            relations: RelationKeys {
+                identity,
+                ..Default::default()
+            },
             category: Category::Mail,
             title: subject.unwrap_or_else(|| "(no subject)".into()),
             subtitle: author_clean.clone().unwrap_or_default(),
@@ -310,23 +323,13 @@ pub fn query_messages(
     Ok(docs)
 }
 
-/// Strip a single matching pair of angle brackets from an RFC-5322 Message-ID.
-/// Returns the input unchanged if it is not a balanced `<...>` pair.
-fn strip_angle_brackets(s: String) -> String {
-    if s.len() >= 2 && s.starts_with('<') && s.ends_with('>') {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s
-    }
-}
-
 const GLODA_CURSOR_FILE: &str = "gloda_cursor.json";
 
 fn doc_gloda_id(doc: &Document) -> Option<u64> {
     doc.id.0.strip_prefix("mail:").and_then(|s| s.parse().ok())
 }
 
-fn read_cursor(state_dir: &std::path::Path) -> u64 {
+fn load_progress(state_dir: &std::path::Path) -> u64 {
     let path = state_dir.join(GLODA_CURSOR_FILE);
     match std::fs::read_to_string(&path) {
         Ok(s) => serde_json::from_str::<u64>(s.trim()).unwrap_or(0),
@@ -334,14 +337,39 @@ fn read_cursor(state_dir: &std::path::Path) -> u64 {
     }
 }
 
-fn write_cursor(state_dir: &std::path::Path, last_key: u64) -> Result<()> {
-    let _ = std::fs::create_dir_all(state_dir);
+fn save_progress(state_dir: &std::path::Path, last_key: u64) -> Result<()> {
+    std::fs::create_dir_all(state_dir)?;
     let path = state_dir.join(GLODA_CURSOR_FILE);
     std::fs::write(path, serde_json::to_string(&last_key)?)?;
     Ok(())
 }
 
+fn emit_messages(
+    mut docs: Vec<Document>,
+    ctx: &SourceContext,
+    sink: &dyn MutationSink,
+) -> Result<Option<u64>> {
+    let Some(last) = docs.last() else {
+        return Ok(None);
+    };
+    // The query is ordered by increasing database id.
+    let last_id = doc_gloda_id(last).context("Invalid message id in batch")?;
+    for doc in &mut docs {
+        doc.source_instance = ctx.instance_id.to_string();
+    }
+    sink.emit(Mutation::UpsertMany(docs))?;
+    Ok(Some(last_id))
+}
+
 impl lixun_sources::source::IndexerSource for GlodaSource {
+    fn supports_sync(&self) -> bool {
+        true
+    }
+
+    fn automatic_sync_available(&self) -> bool {
+        self.database_path().is_file()
+    }
+
     fn kind(&self) -> &'static str {
         "gloda"
     }
@@ -376,116 +404,51 @@ impl lixun_sources::source::IndexerSource for GlodaSource {
         }
     }
 
-    fn on_tick(
-        &self,
-        ctx: &lixun_sources::source::SourceContext,
-        sink: &dyn lixun_sources::source::MutationSink,
-    ) -> Result<()> {
-        let db_path = self.profile_path.join("global-messages-db.sqlite");
-        if !db_path.exists() {
-            return Ok(());
-        }
-
-        let cursor = read_cursor(ctx.state_dir);
-        let batch_limit = self.limit;
-        let result: rusqlite::Result<Vec<Document>> = with_busy_retry(|| {
-            let conn = self.open_db()?;
-            query_messages(&conn, cursor, batch_limit)
-        });
-
-        let docs = match result {
-            Ok(d) => d,
-            Err(e) if is_busy(&e) => {
-                tracing::warn!("gloda busy after retries; deferring to next tick");
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        };
-
-        if docs.is_empty() {
-            return Ok(());
-        }
-
-        let instance_id = ctx.instance_id.to_string();
-        let mut new_cursor = cursor;
-        let mut batch: Vec<Document> = Vec::with_capacity(docs.len());
-        for mut doc in docs {
-            if let Some(gid) = doc_gloda_id(&doc) {
-                new_cursor = new_cursor.max(gid);
-            }
-            doc.source_instance = instance_id.clone();
-            batch.push(doc);
-        }
-        sink.emit(lixun_sources::source::Mutation::UpsertMany(batch))?;
-
-        if new_cursor > cursor {
-            let _ = write_cursor(ctx.state_dir, new_cursor);
+    fn on_tick(&self, ctx: &SourceContext, sink: &dyn MutationSink) -> Result<()> {
+        let after = load_progress(ctx.state_dir);
+        let conn = self.open_db().context("Cannot open message database")?;
+        let docs = with_busy_retry(|| query_messages(&conn, after, self.limit))
+            .context("Cannot read message database")?;
+        if let Some(last_id) = emit_messages(docs, ctx, sink)? {
+            save_progress(ctx.state_dir, last_id)?;
         }
         Ok(())
     }
 
-    fn reindex_full(
-        &self,
-        ctx: &lixun_sources::source::SourceContext,
-        sink: &dyn lixun_sources::source::MutationSink,
-    ) -> Result<()> {
-        sink.emit(lixun_sources::source::Mutation::DeleteSourceInstance {
+    fn reindex_full(&self, ctx: &SourceContext, sink: &dyn MutationSink) -> Result<()> {
+        ensure!(self.limit > 0, "Message batch size must be positive");
+        ensure!(
+            self.automatic_sync_available(),
+            "Message database unavailable"
+        );
+        // Verify the schema and read the first page before changing either
+        // the indexed instance or its stored progress. Keep memory bounded.
+        let conn = self.open_db().context("Cannot open message database")?;
+        let page = |after| {
+            with_busy_retry(|| query_messages(&conn, after, self.limit))
+                .context("Cannot read message database")
+        };
+        let mut docs = page(0)?;
+        // If a later page fails, the next tick can resume from the beginning.
+        save_progress(ctx.state_dir, 0)?;
+        sink.emit(Mutation::DeleteSourceInstance {
             instance_id: ctx.instance_id.to_string(),
         })?;
-        let _ = std::fs::remove_file(ctx.state_dir.join(GLODA_CURSOR_FILE));
 
-        let db_path = self.profile_path.join("global-messages-db.sqlite");
-        if !db_path.exists() {
-            return Ok(());
+        let mut latest = 0;
+        while let Some(last_id) = emit_messages(docs, ctx, sink)? {
+            latest = last_id;
+            docs = page(latest)?;
         }
-
-        let mut cursor: u64 = 0;
-        let batch_limit = self.limit;
-        loop {
-            let c = cursor;
-            let result: rusqlite::Result<Vec<Document>> = with_busy_retry(|| {
-                let conn = self.open_db()?;
-                query_messages(&conn, c, batch_limit)
-            });
-            let docs = match result {
-                Ok(d) => d,
-                Err(e) if is_busy(&e) => {
-                    tracing::warn!("gloda busy during reindex_full; aborting this pass");
-                    return Ok(());
-                }
-                Err(e) => return Err(e.into()),
-            };
-
-            if docs.is_empty() {
-                break;
-            }
-
-            let instance_id = ctx.instance_id.to_string();
-            let mut new_cursor = cursor;
-            let mut batch: Vec<Document> = Vec::with_capacity(docs.len());
-            for mut doc in docs {
-                if let Some(gid) = doc_gloda_id(&doc) {
-                    new_cursor = new_cursor.max(gid);
-                }
-                doc.source_instance = instance_id.clone();
-                batch.push(doc);
-            }
-            sink.emit(lixun_sources::source::Mutation::UpsertMany(batch))?;
-
-            if new_cursor == cursor {
-                break;
-            }
-            cursor = new_cursor;
-        }
-
-        let _ = write_cursor(ctx.state_dir, cursor);
-        Ok(())
+        save_progress(ctx.state_dir, latest)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Capture;
+    use lixun_sources::IndexerSource;
     use rusqlite::Connection;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -512,6 +475,61 @@ mod tests {
     }
 
     #[test]
+    fn sync_fails_before_replacing_an_unavailable_or_invalid_database() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = GlodaSource::new(tmp.path().into(), 0, 2);
+        let ctx = SourceContext {
+            instance_id: "inbox",
+            state_dir: tmp.path(),
+        };
+        let sink = Capture::default();
+        assert!(source.supports_sync());
+        assert!(!source.automatic_sync_available());
+        save_progress(ctx.state_dir, 42).unwrap();
+        assert!(source.sync(&ctx, &sink).is_err());
+        assert!(!source.database_path().exists());
+        std::fs::write(source.database_path(), b"invalid").unwrap();
+        assert!(source.automatic_sync_available());
+        assert!(source.sync(&ctx, &sink).is_err());
+        assert!(source.on_tick(&ctx, &sink).is_err());
+        assert_eq!(load_progress(ctx.state_dir), 42);
+        assert!(sink.0.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn sync_replaces_only_the_selected_instance_and_advances_progress() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = GlodaSource::new(tmp.path().into(), 0, 1);
+        let ctx = SourceContext {
+            instance_id: "inbox",
+            state_dir: tmp.path(),
+        };
+        let conn = Connection::open(source.database_path()).unwrap();
+        setup_schema(&conn);
+        conn.execute_batch("INSERT INTO messages (id) VALUES (2), (5)")
+            .unwrap();
+        let sink = Capture::default();
+        save_progress(ctx.state_dir, 42).unwrap();
+        source.sync(&ctx, &sink).unwrap();
+        assert_eq!(load_progress(ctx.state_dir), 5);
+        source.on_tick(&ctx, &sink).unwrap();
+        let events = sink.0.into_inner().unwrap();
+        let [
+            Mutation::DeleteSourceInstance { instance_id },
+            Mutation::UpsertMany(a),
+            Mutation::UpsertMany(b),
+        ] = events.as_slice()
+        else {
+            panic!("expected instance replacement and two pages");
+        };
+        assert_eq!(instance_id, ctx.instance_id);
+        assert_eq!(a[0].source_instance, ctx.instance_id);
+        assert_eq!(b[0].source_instance, ctx.instance_id);
+        assert_eq!(doc_gloda_id(&a[0]), Some(2));
+        assert_eq!(doc_gloda_id(&b[0]), Some(5));
+    }
+
+    #[test]
     fn test_gloda_query_against_real_schema() {
         let conn = Connection::open_in_memory().unwrap();
         setup_schema(&conn);
@@ -531,6 +549,7 @@ mod tests {
         let docs = query_messages(&conn, 0, 1000).unwrap();
         assert_eq!(docs.len(), 1);
         let d = &docs[0];
+        assert_eq!(d.relations.identity.as_deref(), Some("mid:abc@example.com"));
         // Gloda stores PRTime microseconds; Document.mtime is Unix
         // seconds (2025-01-01T00:00:00Z here).
         assert_eq!(d.mtime, 1_735_689_600);
@@ -634,9 +653,36 @@ mod tests {
 
         let docs = query_messages(&conn, 0, 1000).unwrap();
         assert_eq!(docs.len(), 1);
+        assert!(docs[0].relations.identity.is_none());
         match &docs[0].action {
             Action::OpenUri { uri } => assert_eq!(uri, "mid:42"),
             _ => panic!("expected OpenUri action"),
+        }
+    }
+
+    #[test]
+    fn message_identity_accepts_only_complete_ids_and_preserves_local_case() {
+        for value in ["Part.A+1@EXAMPLE.COM", " <Part.A+1@EXAMPLE.COM> "] {
+            let id = strip_angle_brackets(value.into());
+            assert_eq!(
+                message_identity(&id).as_deref(),
+                Some("mid:Part.A+1@example.com")
+            );
+        }
+        for invalid in [
+            "",
+            "<42>",
+            "@host",
+            "abc@",
+            "<a@b> <c@d>",
+            "<a@b",
+            "a@b>",
+            "<<a@b>>",
+            "a..b@c",
+            "a@@b",
+        ] {
+            let id = strip_angle_brackets(invalid.into());
+            assert_eq!(message_identity(&id), None, "{invalid}");
         }
     }
 

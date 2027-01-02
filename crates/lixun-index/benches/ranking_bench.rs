@@ -39,6 +39,7 @@ struct Row {
 
 fn make_doc(id: &str, category: Category, title: &str, body: &str) -> Document {
     Document {
+        relations: Default::default(),
         id: DocId(id.to_string()),
         category,
         title: title.to_string(),

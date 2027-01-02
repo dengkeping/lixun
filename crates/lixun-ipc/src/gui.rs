@@ -71,6 +71,8 @@ pub enum GuiCommand {
     /// it through the same selection path as local arrow keys, which
     /// re-arms the debounced selection→preview pipeline.
     PreviewNav { delta: i32 },
+    /// Discard cached history and recents, keeping the active search intact.
+    HistoryForgotten,
 }
 
 /// Response from the GUI to a `GuiCommand`.
